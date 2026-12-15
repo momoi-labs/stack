@@ -88,7 +88,7 @@ test('ignores optional task names without an explicit mapping, even with --yes',
   const tasks = p.ok('tasks')
   assert.match(tasks, /build, cli, down require explicit mappings/)
   assert.doesNotMatch(tasks, /^(build|cli|down) ->/m)
-  assert.match(p.fails('terminal', 'up', p.id, '--yes'), /has no CLI/)
+  assert.match(p.fails('terminal', 'up', p.id, '--yes'), /has no CLI.*map one with --cli runner:task/)
   p.ok('browser', 'up', p.id, '--yes')
   p.ok('down', p.id)
   assert(!existsSync(p.cwd + '/unexpected'))
@@ -99,7 +99,7 @@ test('refuses attach, unknown IDs, missing CLI and unconfirmed serve before setu
   p.write('Makefile', 'serve login smoke:\n\ttouch called\n')
   assert.match(p.fails('browser', 'attach', p.id), /Instance not ready/)
   for (const action of ['up', 'attach']) {
-    assert.match(p.fails('terminal', action, p.id), new RegExp(basename(p.cwd) + ' has no CLI'))
+    assert.match(p.fails('terminal', action, p.id).trim(), new RegExp(basename(p.cwd) + ' has no CLI$'))
   }
   assert.match(p.fails('browser', 'up', '../escape'), /instance ID/)
   assert.match(p.fails('browser', 'up', p.id), /without a TTY.*--yes/)

@@ -155,7 +155,8 @@ export async function launch(t: Instance, window: Window, attach: boolean, flags
   const running = current && ready(t)
   const project = discover(running ? { ...current.tasks, ...flags } : flags)
   if (window === 'terminal' && !(running ? current.tasks.cli : project.tasks.cli)) {
-    throw new Error(basename(process.cwd()) + ' has no CLI')
+    const hint = project.hasCliTask ? ' (map one with --cli runner:task at setup)' : ''
+    throw new Error(basename(process.cwd()) + ' has no CLI' + hint)
   }
   if (running) return open(t, window)
   if (attach) throw new Error(`Instance not ready. Run stack ${window} up ${t.id}`)
