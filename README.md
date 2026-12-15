@@ -48,7 +48,8 @@ died, run `up` again to discard the old instance and start over.
 
 ## Choose tasks
 
-`stack tasks` lists local just recipes, mise tasks and GNU Make targets.
+`stack tasks` lists local just recipes, mise tasks and literal targets from
+the main Makefile. It skips includes and pattern rules without running Make.
 If mise reports an untrusted file, review it before running `mise trust`.
 Stack looks for `serve`, `login` and `smoke`. It also uses `build`, `cli` and
 `down` when present. A missing required task or ambiguous name stops setup

@@ -54,6 +54,16 @@ test('lists local tasks, rejects untrusted mise and reports every runner on a mi
   assert.match(p.ok('tasks'), /serve -> mise:serve\nlogin -> just:login\nsmoke -> make:smoke/)
 })
 
+test('discovers Make targets without evaluating shell expressions or rebuilding includes', t => {
+  const p = project(t)
+  p.write('Makefile', 'X := $(shell touch parsed)\ninclude gen.mk\n' +
+    'gen.mk:\n\ttouch gen.mk remade\nserve login smoke:\n\ttrue\n')
+  assert.match(p.ok('tasks'), /make: gen.mk, login, serve, smoke\n/)
+  assert.match(p.fails('browser', 'attach', p.id), /Instance not ready/)
+  assert(!existsSync(p.cwd + '/parsed'))
+  assert(!existsSync(p.cwd + '/remade'))
+})
+
 test('rejects ambiguity and resolves explicit mappings, with flags first', t => {
   const p = project(t)
   p.write('justfile', 'serve:\n    true\nauth:\n    true\n')
