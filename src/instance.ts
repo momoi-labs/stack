@@ -64,13 +64,11 @@ function create(t: Instance, tasks: Tasks) {
 }
 
 export async function down(t: Instance) {
-  const info = existsSync(t.dir) ? load(t) : undefined
-  const marker = info && lstatSync(t.marker)
   stopServices()
   try {
     removeDockerResources()
   } finally {
-    if (info && marker) await cleanup(t, info, marker.ino)
+    if (existsSync(t.dir)) await cleanup(t, load(t), lstatSync(t.marker).ino)
   }
 }
 
