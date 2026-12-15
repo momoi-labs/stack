@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { parse } from 'smol-toml'
@@ -119,11 +119,28 @@ export function command(task: string) {
 }
 
 function savedSecrets() {
+  const secrets = new Set(Object.values(process.env).filter((value): value is string => !!value))
+  function collect(dir: string) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const file = join(dir, entry.name)
+      if (entry.isDirectory()) collect(file)
+      if (!entry.isFile()) continue
+      const text = readFileSync(file, 'utf8')
+      for (const token of text.match(/\S{16,}/g) || []) secrets.add(token)
+      for (const token of text.match(/[^\s"'=:,{}]{16,}/g) || []) secrets.add(token)
+    }
+  }
   try {
-    return secretMatcher(read().state)
-  } catch (error) {
-    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
-    return () => !missing
+    const dir = process.env.STACK_DIR!
+    collect(dir)
+    const session = existsSync(join(dir, 'browser.json')) && secretMatcher(read().state)
+    return (line: string) => {
+      if (session && session(line)) return true
+      for (const secret of secrets) if (line.includes(secret)) return true
+      return false
+    }
+  } catch {
+    return () => true
   }
 }
 
@@ -133,8 +150,12 @@ export async function runTask(task: string) {
   const before = savedSecrets()
   const child = spawn(runner, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true })
   const tail: string[] = []
+  let pem = false
   createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => {
-    tail.push(stripVTControlCharacters(line))
+    line = stripVTControlCharacters(line)
+    if (line.includes('-----BEGIN ')) pem = true
+    tail.push(pem ? '[redacted]' : line)
+    if (line.includes('-----END ')) pem = false
     if (tail.length > 20) tail.shift()
   })
   const stop = () => {
@@ -146,8 +167,9 @@ export async function runTask(task: string) {
     const [code] = await once(child, 'close')
     if (code !== 0) {
       const after = savedSecrets()
-      const sensitive = /(?:authorization|cookie|password|secret|token|private[_-]?key)["']?\s*[:=]|bearer\s+/i
-      const lines = tail.map(line => before(line) || after(line) || sensitive.test(line) ? '[redacted]' : line)
+      const sensitive = /(?:authorization|cookie|password|secret|token|key)["']?\s*[:=]|bearer\s+|:\/\/[^\s/?#]*@/i
+      const lines = tail.map(line => before(line) || after(line) || sensitive.test(line)
+        ? '[redacted]' : line.replace(/[A-Za-z0-9+/_=.-]{20,}/g, '[redacted]'))
       throw new Error([`${task} failed`, ...lines].join('\n'))
     }
   } finally {

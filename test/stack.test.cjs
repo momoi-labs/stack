@@ -5,11 +5,11 @@ const { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, w
 const { basename, join } = require('node:path')
 const { test } = require('node:test')
 
-function project(t) {
+function project(t, extraEnv = {}) {
   const cwd = mkdtempSync(join(__dirname, 'project-'))
   const id = 'stack-project-' + randomUUID()
   const dir = join(process.env.XDG_RUNTIME_DIR, 'stack', id)
-  const env = { ...process.env, STACK_HEADLESS: '1', TMPDIR: cwd,
+  const env = { ...process.env, ...extraEnv, STACK_HEADLESS: '1', TMPDIR: cwd,
     MISE_STATE_DIR: cwd + '/state', MISE_CONFIG_DIR: cwd + '/config',
     MISE_CACHE_DIR: cwd + '/cache', MISE_DATA_DIR: cwd + '/data' }
   delete env.MISE_TRUSTED_CONFIG_PATHS
@@ -35,7 +35,7 @@ function project(t) {
     if (existsSync(dir)) ok('down', id)
     rmSync(cwd, { recursive: true, force: true })
   })
-  return { cwd, id, dir, write, ok, fails, trust, active }
+  return { cwd, id, dir, write, run, ok, fails, trust, active }
 }
 
 test('lists local tasks, rejects untrusted mise and reports every runner on a missing role', t => {
@@ -114,6 +114,37 @@ test('a mapped server that never writes url times out and stops', t => {
   assert(existsSync(p.cwd + '/called'))
   assert(!p.active('server'))
   assert(!existsSync(p.dir))
+})
+
+test('filters login errors before a browser session exists', t => {
+  const p = project(t, { LOGIN_VALUE: 'from-environment' })
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nlogin:\n\tnode login.cjs\nsmoke:\n\ttrue\n')
+  p.write('login.cjs', `
+    const { readFileSync, writeFileSync } = require('node:fs')
+    const { STACK_DIR, STACK_HOME, LOGIN_VALUE } = process.env
+    console.error('login rejected', readFileSync(STACK_DIR + '/password', 'utf8'))
+    writeFileSync(STACK_HOME + '/session', 'from-private-dir')
+    console.error('session rejected', readFileSync(STACK_HOME + '/session', 'utf8'))
+    console.error('access denied', LOGIN_VALUE)
+    console.error('{"api_key": "json-value"}')
+    console.error('X-API-Key: header-value')
+    console.error('postgres://u:pass@h')
+    console.error('-----BEGIN PRIVATE KEY-----')
+    console.error('MIIEvQIBADANBgkqhkiG9w0BAQEFAASC')
+    console.error('ABcdEg==')
+    console.error('-----END PRIVATE KEY-----')
+    console.error('rejected abcdefghijklmnopqrst again')
+    console.error('connection refused')
+    process.exitCode = 1
+  `)
+  const result = p.run('browser', 'up', p.id, '--yes')
+  assert.equal(result.status, 1)
+  const output = result.stdout + result.stderr
+  assert(!/[a-f0-9]{64}|from-private-dir|from-environment|json-value|header-value|u:pass|MIIEvQ|ABcdEg|abcdefghijklmnopqrst/.test(output))
+  assert.match(output, /make:login failed/)
+  assert.match(output, /rejected \[redacted\] again/)
+  assert.match(output, /connection refused/)
 })
 
 test('headless browser signs in, reuses the instance, restores the session and cleans up', t => {
