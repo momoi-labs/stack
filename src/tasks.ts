@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { parse } from 'smol-toml'
@@ -92,6 +92,7 @@ export async function confirmServe(project: ReturnType<typeof discover>) {
     if (await yes('save this mapping to .stack.toml?')) {
       if (lstatSync(config, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Linked .stack.toml')
       writeFileSync(config, `serve = ${JSON.stringify(serve)}\n` + project.source)
+      chmodSync(config, 0o644)
     }
   } finally {
     prompt.close()
