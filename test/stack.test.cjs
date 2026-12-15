@@ -40,7 +40,15 @@ function project(t) {
 
 test('prints usage on stdout for both help flags outside a project', t => {
   const p = project(t)
-  for (const flag of ['--help', '-h']) assert.match(p.ok(flag), /^Usage: stack /)
+  for (const flag of ['--help', '-h']) {
+    const help = p.ok(flag)
+    assert.match(help, /^Usage: stack /)
+    for (const role of ['serve', 'login', 'smoke', 'build', 'cli', 'down']) {
+      assert(help.includes(`--${role} runner:task`))
+    }
+    assert.match(help, /--yes\b/)
+    assert.match(help, /--url-timeout <seconds>/)
+  }
 })
 
 test('lists local tasks, rejects untrusted mise and reports every runner on a missing role', t => {

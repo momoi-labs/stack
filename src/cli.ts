@@ -21,7 +21,23 @@ async function main() {
     }
   })
   const { help, yes, ...flags }: { help?: boolean, yes?: boolean } & Flags = values
-  if (help) return console.log(usage)
+  if (help) return console.log(`Usage: stack <command> [options]
+
+Commands
+  browser up|attach <id>    Open a signed-in browser
+  terminal up|attach <id>   Open a terminal with the project CLI
+  smoke <id>                Run the project's smoke test
+  down <id>                 Stop the instance and delete its state
+  tasks                     List project tasks and role mappings
+
+Options
+  --yes                     Skip the serve confirmation
+  --url-timeout <seconds>   Set how long to wait for the server URL
+
+Task mappings (override .stack.toml)
+${roles.map(role => `  --${role} runner:task`).join('\n')}
+
+Set STACK_HEADLESS=1 to run the browser without a visible window.`)
   const [action, arg, id] = positionals
   if (action === 'tasks' && positionals.length === 1) {
     const { tasks, list } = discover(flags)
