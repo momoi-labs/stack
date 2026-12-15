@@ -88,7 +88,7 @@ export function removeDockerResources() {
 
 export function checkSecrets(state: ReturnType<typeof read>['state']) {
   const secrets = [
-    ...state.cookies.map(cookie => cookie.value),
+    ...state.cookies.map(cookie => cookie.value).filter(value => value.length >= 16),
     ...(state.credentials || []).map(key => key.privateKey),
     ...state.origins.flatMap(origin => origin.localStorage.map(item => item.value).filter(value => value.length >= 16))
   ].filter(Boolean)
