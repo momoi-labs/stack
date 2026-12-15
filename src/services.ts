@@ -86,12 +86,17 @@ export function removeDockerResources() {
   if (failure) throw failure
 }
 
-export function checkSecrets(state: ReturnType<typeof read>['state']) {
+export function secretMatcher(state: ReturnType<typeof read>['state']) {
   const secrets = [
     ...state.cookies.map(cookie => cookie.value).filter(value => value.length >= 16),
     ...(state.credentials || []).map(key => key.privateKey),
     ...state.origins.flatMap(origin => origin.localStorage.map(item => item.value).filter(value => value.length >= 16))
   ].filter(Boolean)
+  return (line: string) => secrets.some(key => line.includes(key))
+}
+
+export function checkSecrets(state: ReturnType<typeof read>['state']) {
+  const hasSecret = secretMatcher(state)
   const journal = run('journalctl', '--user', ...services.flatMap(service => ['-u', unit(service)]), '--no-pager', '-o', 'cat')
   const pids = new Set([String(process.pid)])
   for (const service of services) {
@@ -104,7 +109,7 @@ export function checkSecrets(state: ReturnType<typeof read>['state']) {
   }
   const argv = run('ps', '-ww', '-p', [...pids].join(','), '-o', 'args=')
   for (const [label, text] of [['journal', journal], ['argv', argv]]) {
-    const count = text.split('\n').filter(line => secrets.some(key => line.includes(key))).length
+    const count = text.split('\n').filter(hasSecret).length
     console.log(`${label} secret matches: ${count}`)
     if (count) throw new Error('Secret leaked')
   }

@@ -3,7 +3,10 @@ import { once } from 'node:events'
 import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
+import { stripVTControlCharacters } from 'node:util'
 import { parse } from 'smol-toml'
+import { read } from './helper'
+import { secretMatcher } from './services'
 
 export const roles = ['serve', 'login', 'smoke', 'build', 'cli', 'down'] as const
 type Role = typeof roles[number]
@@ -110,18 +113,38 @@ export function command(task: string) {
   return [runner, '--', name]
 }
 
+function savedSecrets() {
+  try {
+    return secretMatcher(read().state)
+  } catch (error) {
+    const missing = (error as NodeJS.ErrnoException).code === 'ENOENT'
+    return () => !missing
+  }
+}
+
 export async function runTask(task: string) {
   const [runner, ...args] = command(task)
   if (runner === 'mise') checkTrust()
-  const child = spawn(runner, args, { stdio: 'ignore', detached: true })
+  const before = savedSecrets()
+  const child = spawn(runner, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true })
+  const tail: string[] = []
+  createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => {
+    tail.push(stripVTControlCharacters(line))
+    if (tail.length > 20) tail.shift()
+  })
   const stop = () => {
     if (child.pid) process.kill(-child.pid, 'SIGTERM')
   }
   process.once('SIGTERM', stop)
   process.once('SIGINT', stop)
   try {
-    const [code] = await once(child, 'exit')
-    if (code !== 0) throw new Error(`${task} failed`)
+    const [code] = await once(child, 'close')
+    if (code !== 0) {
+      const after = savedSecrets()
+      const sensitive = /(?:authorization|cookie|password|secret|token|private[_-]?key)["']?\s*[:=]|bearer\s+/i
+      const lines = tail.map(line => before(line) || after(line) || sensitive.test(line) ? '[redacted]' : line)
+      throw new Error([`${task} failed`, ...lines].join('\n'))
+    }
   } finally {
     process.off('SIGTERM', stop)
     process.off('SIGINT', stop)
