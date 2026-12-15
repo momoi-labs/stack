@@ -15,7 +15,7 @@ function listing(runner: string, ...args: string[]) {
   const result = spawnSync(runner, args, {
     encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 16 * 1024 * 1024
   })
-  if (result.status === 0 || (runner === 'make' && result.status === 1)) return result.stdout
+  if (result.status === 0) return result.stdout
   if (runner === 'mise' && /trust/i.test(result.stderr)) throw new Error(trustError)
   throw new Error(`Could not list ${runner} tasks`)
 }
@@ -41,13 +41,16 @@ function justTasks(files: string[]): string[] {
 function makeTasks(files: string[]): string[] {
   const file = ['GNUmakefile', 'makefile', 'Makefile'].find(name => files.includes(name))
   if (!file) return []
-  const data = listing('make', '-qpRr', '-f', file, '--eval=.stack-list: ;', '.stack-list')
-  const targets = data.split('\n# Files\n')[1]?.split('\n# files hash-table')[0]
-  if (!targets) throw new Error('Could not list GNU Make targets')
-  return targets.split('\n\n').flatMap(entry => {
-    const match = /^([^.#\s:][^\s:]*):/.exec(entry.trimStart())
-    return match ? [match[1]] : []
-  })
+  const targets = new Set<string>()
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    if (line.startsWith('\t') || /^\s*(?:-?include|sinclude)\s/.test(line)) continue
+    const rule = /^([^#:$=]+):(?!:*=)/.exec(line)
+    if (!rule) continue
+    for (const name of rule[1].trim().split(/\s+/)) {
+      if (name && !name.startsWith('.') && !name.includes('%') && name !== '&') targets.add(name)
+    }
+  }
+  return [...targets]
 }
 
 export function discover(flags: Tasks) {
