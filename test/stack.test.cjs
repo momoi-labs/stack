@@ -116,6 +116,16 @@ test('a mapped server that never writes url times out and stops', t => {
   assert(!existsSync(p.dir))
 })
 
+test('reports a failed task while a background process still holds stderr', t => {
+  const p = project(t)
+  p.write('Makefile', 'serve login smoke:\n\ttrue\nbuild:\n\t(sleep 5 &); echo "build stopped" >&2; exit 1\n')
+  const started = Date.now()
+  const error = p.fails('browser', 'up', p.id, '--yes', '--build', 'make:build')
+  assert(Date.now() - started < 3000)
+  assert.match(error, /make:build failed\nbuild stopped/)
+  assert(!existsSync(p.dir))
+})
+
 test('filters login errors before a browser session exists', t => {
   const p = project(t, { LOGIN_VALUE: 'from-environment' })
   copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
