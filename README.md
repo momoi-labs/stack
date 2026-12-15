@@ -137,7 +137,9 @@ Version 1 has four fields.
 | `state` | Playwright `context.storageState({ credentials: true })` |
 | `caFile` | Optional absolute path to a CA certificate inside `STACK_DIR` |
 
-Chromium maps the app hostname to loopback and restores the saved state
-in an instance-specific profile. For a private CA, install `certutil` and
+For both headless login and the visible browser, Chromium maps any non-IP
+hostname in the URL to `127.0.0.1`. You can use a name like `console.demo.test`
+without a DNS record. Chromium restores the saved state in a profile for
+that instance. For a private CA, install `certutil` and
 pass `caFile` to both `open({ url, caFile })` and `save(page, { caFile })`.
 Only the instance's Chromium profile trusts that CA.

@@ -32,7 +32,8 @@ function serve() {
     response.end('<form method="post" action="/login"><input type="password" name="password"></form>')
   })
   server.listen(0, '127.0.0.1', () => {
-    writeFileSync(dir + '/url.tmp', 'http://127.0.0.1:' + server.address().port)
+    const host = process.argv[3] || '127.0.0.1'
+    writeFileSync(dir + '/url.tmp', 'http://' + host + ':' + server.address().port)
     renameSync(dir + '/url.tmp', dir + '/url')
   })
 }
