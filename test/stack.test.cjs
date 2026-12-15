@@ -38,6 +38,11 @@ function project(t, extraEnv = {}) {
   return { cwd, id, dir, write, run, ok, fails, trust, active }
 }
 
+test('prints usage on stdout for both help flags outside a project', t => {
+  const p = project(t)
+  for (const flag of ['--help', '-h']) assert.match(p.ok(flag), /^Usage: stack /)
+})
+
 test('lists local tasks, rejects untrusted mise and reports every runner on a missing role', t => {
   const p = project(t)
   p.write('justfile', 'login:\n    true\n')
@@ -106,14 +111,25 @@ test('refuses attach, unknown IDs, missing CLI and unconfirmed serve before setu
 test('a mapped server that never writes url times out and stops', t => {
   const p = project(t)
   p.write('Makefile', 'start:\n\ttouch called\n\tsleep 60\nlogin smoke:\n\ttrue\n')
+  p.write('.stack.toml', 'url-timeout = 2\n')
   const started = Date.now()
-  const error = p.fails('browser', 'up', p.id, '--serve', 'make:start')
-  assert(Date.now() - started >= 15000)
-  assert.match(error, /did not write \$STACK_DIR\/url/)
+  const error = p.fails('browser', 'up', p.id, '--serve', 'make:start', '--url-timeout', '1')
+  assert(Date.now() - started >= 1000)
+  assert.match(error, /did not write \$STACK_DIR\/url within 1 second\n/)
   assert.match(error, /make: login, smoke, start/)
   assert(existsSync(p.cwd + '/called'))
   assert(!p.active('server'))
   assert(!existsSync(p.dir))
+})
+
+test('uses the project URL timeout and rejects invalid values', t => {
+  const p = project(t)
+  p.write('Makefile', 'serve:\n\tsleep 60\nlogin smoke:\n\ttrue\n')
+  p.write('.stack.toml', 'url-timeout = 0.5\n')
+  assert.match(p.fails('browser', 'up', p.id, '--yes'), /within 0\.5 seconds/)
+  assert.match(p.fails('tasks', '--url-timeout', '0'), /url-timeout must be a positive number/)
+  p.write('.stack.toml', 'url-timeout = "slow"\n')
+  assert.match(p.fails('tasks'), /url-timeout must be a positive number/)
 })
 
 test('reports a failed task while a background process still holds stderr', t => {
