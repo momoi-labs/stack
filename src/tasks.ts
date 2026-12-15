@@ -89,7 +89,8 @@ export function discover(flags: Flags) {
     else errors.push(`Missing ${role}. Use --${role} runner:task`)
   }
   if (errors.length) throw new Error([...errors, list].join('\n'))
-  return { tasks, list, source, urlTimeout, mapped: flags.serve !== undefined || saved.serve !== undefined }
+  const hasCliTask = Object.values(runners).some(names => names.includes('cli'))
+  return { tasks, list, source, urlTimeout, hasCliTask, mapped: flags.serve !== undefined || saved.serve !== undefined }
 }
 
 export async function confirmServe(project: ReturnType<typeof discover>) {
