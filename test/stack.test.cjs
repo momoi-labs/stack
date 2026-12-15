@@ -180,16 +180,16 @@ test('keeps failed login output private until down', t => {
   assert(!existsSync(p.dir))
 })
 
-test('failed down keeps only its log and marker for retry and reports the setup error first', t => {
+test('failed down keeps the logs and marker for retry and reports the setup error first', t => {
   const p = project(t)
   copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
   p.write('Makefile', 'serve login smoke:\n\tnode app.cjs $@\n' +
     'cli:\n\tmkdir -p "$$STACK_DIR/chromium/profile"\n\texit 1\nbad:\n\texit 3\n')
   try {
     const error = p.fails('browser', 'up', p.id, '--yes', '--cli', 'make:cli', '--down', 'make:bad')
-    assert.deepEqual(readdirSync(p.dir).sort(), ['.stack', 'down.log'])
+    assert.deepEqual(readdirSync(p.dir).sort(), ['.stack', 'cli.log', 'down.log'])
     assert(!p.active('server'))
-    assert.equal(error, 'stack: cli (make:cli) failed with exit code 2\n' +
+    assert.equal(error, `stack: cli (make:cli) failed with exit code 2; output: ${p.dir}/cli.log\n` +
       `down (make:bad) failed with exit code 2; output: ${p.dir}/down.log\n`)
     const retry = p.fails('down', p.id)
     assert(retry.includes(`Fix the task or remove ${p.dir}`))
