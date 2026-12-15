@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { browserTmp, hostFor, read } from './helper'
 import { active, checkSecrets, checkUnused, removeDockerResources, start, stopServices, waitFor, type Window } from './services'
-import { command, confirmServe, discover, runTask, type Tasks } from './tasks'
+import { command, confirmServe, discover, optionalRoles, runTask, type Tasks } from './tasks'
 import { cliConfig } from './window'
 
 export function instance(id: string) {
@@ -41,13 +41,14 @@ function load(t: Instance) {
   if (realpathSync(t.dir) !== t.dir || !lstatSync(t.marker, { throwIfNoEntry: false })?.isFile()) {
     throw new Error('Unowned instance directory')
   }
-  let info: { id: string, dir: string, root: string, tasks: Tasks }
+  let info: { id: string, dir: string, root: string, tasks: Tasks, optionalMapped?: boolean }
   try {
     info = JSON.parse(readFileSync(t.marker, 'utf8'))
   } catch {
     throw new Error('Invalid instance marker')
   }
   if (info.id !== t.id || info.dir !== t.dir || !isAbsolute(info.root) || !info.tasks) throw new Error('Wrong instance marker')
+  if (!info.optionalMapped) for (const role of optionalRoles) delete info.tasks[role]
   process.env.TMPDIR = t.dir
   return info
 }
@@ -58,7 +59,7 @@ function create(t: Instance, tasks: Tasks) {
   if (realpathSync(base) !== base) throw new Error('Linked instance directory')
   checkUnused()
   mkdirSync(t.dir, { mode: 0o700 })
-  writeFileSync(t.marker, JSON.stringify({ id: t.id, dir: t.dir, root: process.cwd(), tasks }), { flag: 'wx' })
+  writeFileSync(t.marker, JSON.stringify({ id: t.id, dir: t.dir, root: process.cwd(), tasks, optionalMapped: true }), { flag: 'wx' })
   mkdirSync(t.home, { mode: 0o700 })
   process.env.TMPDIR = t.dir
 }

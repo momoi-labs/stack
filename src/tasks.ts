@@ -8,6 +8,7 @@ import { parse } from 'smol-toml'
 export const roles = ['serve', 'login', 'smoke', 'build', 'cli', 'down'] as const
 type Role = typeof roles[number]
 export type Tasks = Partial<Record<Role, string>>
+export const optionalRoles = new Set<Role>(['build', 'cli', 'down'])
 const config = '.stack.toml'
 const trustError = 'Untrusted mise.toml, run mise trust'
 
@@ -70,12 +71,13 @@ export function discover(flags: Tasks) {
   const errors = []
   for (const role of roles) {
     const mapping = flags[role] ?? saved[role]
+    if (mapping === undefined && optionalRoles.has(role)) continue
     const matches = Object.entries(runners).flatMap(([runner, names]) =>
       names.filter(name => mapping === undefined ? name === role : runner + ':' + name === mapping)
         .map(name => runner + ':' + name))
     if (matches.length === 1) tasks[role] = matches[0]
     else if (matches.length > 1) errors.push(`Ambiguous ${role}: ${matches.join(', ')}. Use --${role} runner:task`)
-    else if (mapping !== undefined || ['serve', 'login', 'smoke'].includes(role)) errors.push(`Missing ${role}. Use --${role} runner:task`)
+    else errors.push(`Missing ${role}. Use --${role} runner:task`)
   }
   if (errors.length) throw new Error([...errors, list].join('\n'))
   return { tasks, list, source, mapped: flags.serve !== undefined || saved.serve !== undefined }

@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { down, instance, launch, smoke, withLock } from './instance'
-import { discover, roles, type Tasks } from './tasks'
+import { discover, optionalRoles, roles, type Tasks } from './tasks'
 
 async function main() {
   process.umask(0o077)
@@ -21,6 +21,7 @@ async function main() {
   if (action === 'tasks' && positionals.length === 1) {
     const { tasks, list } = discover(flags)
     console.log(list)
+    console.log([...optionalRoles].join(', ') + ' require explicit mappings via flags or .stack.toml')
     for (const role of roles) if (tasks[role]) console.log(role + ' -> ' + tasks[role])
     return
   }
