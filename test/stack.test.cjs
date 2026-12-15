@@ -146,6 +146,17 @@ test('headless browser signs in, reuses the instance, restores the session and c
   assert.equal(readFileSync(p.cwd + '/called', 'utf8'), 'build\nserve\nlogin\ncli\nsmoke\ndown\n')
 })
 
+test('maps a .test hostname to loopback for login and the persistent browser', t => {
+  const p = project(t)
+  const host = 'console.' + p.id + '.test'
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', `serve:\n\tnode app.cjs serve ${host}\nlogin smoke:\n\tnode app.cjs $@\n`)
+  p.ok('browser', 'up', p.id, '--yes')
+  const saved = JSON.parse(readFileSync(p.dir + '/browser.json', 'utf8'))
+  assert.equal(new URL(saved.url).hostname, host)
+  assert.equal(readFileSync(p.cwd + '/visits', 'utf8'), 'account\naccount\n')
+})
+
 test('down removes only Docker resources with the exact instance label, even after state loss', t => {
   if (spawnSync('docker', ['info'], { stdio: 'ignore' }).status !== 0) {
     return t.skip('Docker CLI or daemon unavailable')
