@@ -4,7 +4,7 @@ import { createServer } from 'node:net'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { browserTmp, hostFor, read } from './helper'
 import { active, checkSecrets, checkUnused, removeDockerResources, start, stopServices, waitFor, type Window } from './services'
-import { command, confirmServe, discover, optionalRoles, runTask, type Tasks } from './tasks'
+import { command, confirmServe, discover, optionalRoles, runTask, type Flags, type Tasks } from './tasks'
 import { cliConfig } from './window'
 
 export function instance(id: string) {
@@ -90,7 +90,7 @@ function ready(t: Instance) {
   return existsSync(t.ready) && active('server')
 }
 
-export async function smoke(t: Instance, flags: Tasks) {
+export async function smoke(t: Instance, flags: Flags) {
   const current = existsSync(t.dir) ? load(t) : undefined
   if (current?.root !== process.cwd() || !ready(t)) throw new Error('Instance not ready')
   const { tasks } = discover({ ...current.tasks, ...flags })
@@ -115,7 +115,7 @@ function checkInterrupted() {
   if (process.exitCode) throw new Error('Setup interrupted')
 }
 
-async function setup(t: Instance, window: Window, { tasks, list }: ReturnType<typeof discover>) {
+async function setup(t: Instance, window: Window, { tasks, list, urlTimeout }: ReturnType<typeof discover>) {
   const interrupt = (signal: string) => {
     process.exitCode = signal === 'SIGINT' ? 130 : 143
   }
@@ -125,7 +125,8 @@ async function setup(t: Instance, window: Window, { tasks, list }: ReturnType<ty
     if (tasks.build) await runTask(tasks.build)
     checkInterrupted()
     start('server', command(tasks.serve!))
-    await waitFor(t.url, 'server', `${tasks.serve} did not write $STACK_DIR/url within 15 seconds\n${list}`)
+    const duration = urlTimeout === 1 ? '1 second' : urlTimeout + ' seconds'
+    await waitFor(t.url, 'server', `${tasks.serve} did not write $STACK_DIR/url within ${duration}\n${list}`, urlTimeout)
     hostFor(readFileSync(t.url, 'utf8').trim())
     checkInterrupted()
     await runTask(tasks.login!)
@@ -148,7 +149,7 @@ async function setup(t: Instance, window: Window, { tasks, list }: ReturnType<ty
   }
 }
 
-export async function launch(t: Instance, window: Window, attach: boolean, flags: Tasks, yes: boolean) {
+export async function launch(t: Instance, window: Window, attach: boolean, flags: Flags, yes: boolean) {
   const current = existsSync(t.dir) ? load(t) : undefined
   if (current && current.root !== process.cwd()) throw new Error('Wrong project directory')
   const running = current && ready(t)

@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { down, instance, launch, smoke, withLock } from './instance'
-import { discover, optionalRoles, roles, type Tasks } from './tasks'
+import { discover, optionalRoles, roles, type Flags } from './tasks'
 
 const usage = 'Usage: stack browser|terminal up|attach <id> | smoke|down <id> | tasks'
 
@@ -16,10 +16,11 @@ async function main() {
     options: {
       help: { type: 'boolean', short: 'h' },
       yes: { type: 'boolean' },
+      'url-timeout': { type: 'string' },
       ...Object.fromEntries(roles.map(role => [role, { type: 'string' }]))
     }
   })
-  const { help, yes, ...flags }: { help?: boolean, yes?: boolean } & Tasks = values
+  const { help, yes, ...flags }: { help?: boolean, yes?: boolean } & Flags = values
   if (help) return console.log(usage)
   const [action, arg, id] = positionals
   if (action === 'tasks' && positionals.length === 1) {
