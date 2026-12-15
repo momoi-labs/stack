@@ -75,6 +75,20 @@ test('rejects ambiguity and resolves explicit mappings, with flags first', t => 
   assert.match(p.fails('tasks', '--serve', 'mise:missing'), /Missing serve/)
 })
 
+test('ignores optional task names without an explicit mapping, even with --yes', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve login smoke:\n\tnode app.cjs $@\nbuild cli down:\n\ttouch unexpected\n')
+  p.write('justfile', 'down:\n    touch unexpected\n')
+  const tasks = p.ok('tasks')
+  assert.match(tasks, /build, cli, down require explicit mappings/)
+  assert.doesNotMatch(tasks, /^(build|cli|down) ->/m)
+  assert.match(p.fails('terminal', 'up', p.id, '--yes'), /has no CLI/)
+  p.ok('browser', 'up', p.id, '--yes')
+  p.ok('down', p.id)
+  assert(!existsSync(p.cwd + '/unexpected'))
+})
+
 test('refuses attach, unknown IDs, missing CLI and unconfirmed serve before setup', t => {
   const p = project(t)
   p.write('Makefile', 'serve login smoke:\n\ttouch called\n')
@@ -109,7 +123,8 @@ test('headless browser signs in, reuses the instance, restores the session and c
   p.trust()
   p.write('justfile', 'login:\n    node app.cjs login\n')
   p.write('Makefile', '.PHONY: build cli smoke down\nbuild cli smoke down:\n\tnode app.cjs $@\n')
-  assert.match(p.ok('browser', 'up', p.id, '--yes'), /browser ready/)
+  p.write('.stack.toml', 'build = "make:build"\ncli = "make:cli"\n')
+  assert.match(p.ok('browser', 'up', p.id, '--yes', '--down', 'make:down'), /browser ready/)
   assert(p.active('server'))
   assert(p.active('browser'))
   assert(!p.active('terminal'))

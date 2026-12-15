@@ -36,8 +36,7 @@ stack down demo
   Each opens only the requested window. Closing a window leaves the server
   running. Set `STACK_HEADLESS=1` to run the browser without a visible window.
 - `browser attach` and `terminal attach` open or reuse a window on a ready
-  instance. Both terminal commands refuse to start if the project has no
-  `cli` task.
+  instance. Both terminal commands require a `cli` mapping at setup.
 - `smoke` checks the saved session and runs the project's headless check.
   It scans the units' journal and process arguments for saved session secrets.
   It skips cookie and localStorage values shorter than 16 characters.
@@ -52,15 +51,18 @@ died, run `up` again to discard the old instance and start over.
 `stack tasks` lists local just recipes, mise tasks and literal targets from
 the main Makefile. It skips includes and pattern rules without running Make.
 If mise reports an untrusted file, review it before running `mise trust`.
-Stack looks for `serve`, `login` and `smoke`. It also uses `build`, `cli` and
-`down` when present. A missing required task or ambiguous name stops setup
-and prints the tasks found for each runner.
+Stack looks for `serve`, `login` and `smoke` by name. A missing required task
+or ambiguous name stops setup and prints the tasks found for each runner.
+
+Stack runs `build`, `cli` and `down` only if you map them explicitly at setup.
+Even with `--yes`, Stack skips unmapped optional tasks. Check that your
+`down` task removes only the disposable instance before you map it.
 
 Map any role with `--<role> runner:task`. Flags override the project's
 `.stack.toml`. Both take precedence over an exact name match.
 
 ```sh
-stack browser up demo --serve mise:preview --login just:sign-in
+stack browser up demo --serve mise:preview --login just:sign-in --down mise:cleanup
 ```
 
 To reuse those choices, put them in `.stack.toml` at the project root.
@@ -69,6 +71,7 @@ To reuse those choices, put them in `.stack.toml` at the project root.
 serve = "mise:preview"
 login = "just:sign-in"
 smoke = "make:check-session"
+down = "mise:cleanup"
 ```
 
 When Stack finds `serve` by name, it asks `run <runner>:<task> as serve? [y/N]`
