@@ -208,7 +208,7 @@ test('headless browser signs in, reuses the instance, restores the session and c
   p.write('mise.toml', '[tasks.serve]\nrun = "node app.cjs serve"\n')
   p.trust()
   p.write('justfile', 'login:\n    node app.cjs login\n')
-  p.write('Makefile', '.PHONY: build cli smoke down\nbuild cli smoke down:\n\tnode app.cjs $@\n')
+  p.write('Makefile', '.PHONY: build cli smoke down\nbuild cli smoke down:\n\tnode app.cjs $@\nfail:\n\tfalse\n')
   p.write('.stack.toml', 'build = "make:build"\ncli = "make:cli"\n')
   assert.match(p.ok('browser', 'up', p.id, '--yes', '--down', 'make:down'), /browser ready/)
   assert(p.active('server'))
@@ -224,6 +224,9 @@ test('headless browser signs in, reuses the instance, restores the session and c
   assert.match(p.ok('browser', 'attach', p.id), /already running/)
   assert.match(p.ok('smoke', p.id), /journal secret matches: 0\nargv secret matches: 0\nsmoke passed/)
   assert.equal(readFileSync(p.cwd + '/visits', 'utf8'), 'account\naccount\naccount\n')
+  assert(p.fails('smoke', p.id, '--smoke', 'make:fail').includes(
+    `${p.dir}/smoke.log (read the log before "stack down ${p.id}" removes it)`
+  ))
   p.ok('down', p.id)
   p.ok('down', p.id)
   assert(!p.active('server'))

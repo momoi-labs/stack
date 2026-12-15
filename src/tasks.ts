@@ -127,6 +127,7 @@ export class TaskFailure extends Error {
   constructor(role: Role, task: string, reason: string, readonly log: string) {
     const summary = `${role} (${task}) failed with ${reason}`
     super(`${summary}; output: ${log}`)
+    if (role === 'smoke') this.message += ` (read the log before "stack down ${process.env.STACK_ID}" removes it)`
     this.summary = summary
   }
 }
