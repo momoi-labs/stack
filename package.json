@@ -1,0 +1,24 @@
+{
+  "name": "@momoi-labs/stack",
+  "version": "0.1.0",
+  "description": "Start a disposable project and open a signed-in browser or terminal",
+  "bin": {
+    "stack": "dist/cli.js"
+  },
+  "files": ["dist"],
+  "engines": {
+    "node": ">=22.16"
+  },
+  "scripts": {
+    "build": "tsc && chmod +x dist/cli.js",
+    "test": "node --test test/*.test.cjs"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.0",
+    "smol-toml": "^1.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^7.0.2"
+  }
+}

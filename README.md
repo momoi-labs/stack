@@ -1,0 +1,138 @@
+# Stack
+
+Run `stack browser up demo` in a project to start a disposable instance,
+sign in, and open Chromium. Run `stack down demo` to stop it and erase
+its state.
+
+## Install
+
+Use `mise use npm:@momoi-labs/stack@<version>` with the version you want.
+For 0.1.0, install the matching Chromium build with Playwright.
+
+```sh
+mise use npm:@momoi-labs/stack@0.1.0
+npx playwright-core@1.66.0 install chromium
+```
+
+Stack needs Linux, Node.js 22.16 or later, a systemd user session and the
+runners your project uses. Chromium uses `PLAYWRIGHT_BROWSERS_PATH`, which
+defaults to `~/.cache/ms-playwright`. Terminal sessions need Ghostty and Bash.
+
+## Run a project
+
+Review the project's tasks before you run them. Use the same checkout and
+ID for each command. IDs start with a lowercase letter or digit and can
+contain lowercase letters, digits and hyphens, up to 50 characters.
+
+```sh
+stack tasks
+stack browser up demo
+stack terminal attach demo
+stack smoke demo
+stack down demo
+```
+
+- `browser up` and `terminal up` start the instance or reuse a ready one.
+  Each opens only the requested window. Closing a window leaves the server
+  running. Set `STACK_HEADLESS=1` to run the browser without a visible window.
+- `browser attach` and `terminal attach` open or reuse a window on a ready
+  instance. Both terminal commands refuse to start if the project has no
+  `cli` task.
+- `smoke` checks the saved session and runs the project's headless check.
+  It scans the units' journal and process arguments for saved session secrets.
+- `down` stops the windows and server, removes labeled Docker resources,
+  runs the optional cleanup task and deletes the private directory.
+
+Only one setup can run per ID. If setup stopped halfway or the server
+died, run `up` again to discard the old instance and start over.
+
+## Choose tasks
+
+`stack tasks` lists local just recipes, mise tasks and GNU Make targets.
+If mise reports an untrusted file, review it before running `mise trust`.
+Stack looks for `serve`, `login` and `smoke`. It also uses `build`, `cli` and
+`down` when present. A missing required task or ambiguous name stops setup
+and prints the tasks found for each runner.
+
+Map any role with `--<role> runner:task`. Flags override the project's
+`.stack.toml`. Both take precedence over an exact name match.
+
+```sh
+stack browser up demo --serve mise:preview --login just:sign-in
+```
+
+To reuse those choices, put them in `.stack.toml` at the project root.
+
+```toml
+serve = "mise:preview"
+login = "just:sign-in"
+smoke = "make:check-session"
+```
+
+When Stack finds `serve` by name, it asks `run <runner>:<task> as serve? [y/N]`
+and offers to save the mapping. Without a TTY, pass an explicit mapping or
+use `--yes` after checking that the task starts a disposable server. Every
+server has 15 seconds to write `$STACK_DIR/url`. If it misses the deadline,
+Stack stops the unit and lists the available tasks.
+
+## Project contract v1
+
+Every task receives these environment variables.
+
+| Variable | Value |
+| --- | --- |
+| `STACK_ID` | Instance ID |
+| `STACK_DIR` | Private directory at `$XDG_RUNTIME_DIR/stack/<id>`, mode 700 |
+| `STACK_HOME` | `$STACK_DIR/home`, the terminal's home directory |
+| `STACK_LOGIN_HELPER` | Absolute path to the packaged Node.js helper |
+
+Keep files small. The runtime directory usually lives in memory. Pass
+secrets on stdin or store them in mode 600 files under `STACK_DIR`. Keep
+them out of arguments, environment variables, output and shell history.
+
+1. `build` runs in the foreground before the server starts. Use it for
+   work that might exceed the server deadline.
+2. `serve` chooses free ports and binds only to loopback. Use separate
+   processes, data and volumes for each ID. Once the app accepts requests,
+   write its HTTP or HTTPS URL to a temporary file and rename it to
+   `$STACK_DIR/url`. Stop the instance on SIGTERM.
+3. `login` signs in headlessly through the real UI. Create a disposable
+   user through the app or generate a fresh password for a seeded account.
+   Save the session with the helper below.
+4. `cli` writes mode 600 CLI config under `STACK_HOME` and literal
+   `KEY=VALUE` lines to `$STACK_DIR/cli.env`. Include a JSON argument array
+   such as `STACK_CLI_FIRST=["example","list"]`. Ghostty runs that command
+   before opening a shell. Stack marks setup ready after login and CLI setup.
+5. `smoke` restores the saved session headlessly. Exit nonzero if the app
+   or the session fails.
+6. `down` removes project resources left after a crash. It must tolerate
+   repeated calls.
+
+Stack manages `stack-<id>-server`, `stack-<id>-browser` and
+`stack-<id>-terminal` as systemd user units. Label every Docker container,
+named volume and network with `stack.id=$STACK_ID`. Avoid bind mounts into
+`STACK_DIR`. After a reboot, `stack down <id>` can still remove resources
+by exact label value, even if the runtime directory is gone.
+
+## Browser session
+
+Load the helper with `const { open, save, read } = require(process.env.STACK_LOGIN_HELPER)`.
+Call `const { page, context } = await open({ url })`. Sign in on that page,
+then call `await save(page)` on the page the user should see. In `smoke`,
+call `await open(read())` to restore the session. Close each context in a
+`finally` block.
+
+The helper writes `$STACK_DIR/browser.json` atomically with mode 600.
+Version 1 has four fields.
+
+| Field | Value |
+| --- | --- |
+| `version` | `1` |
+| `url` | Page to open after sign-in |
+| `state` | Playwright `context.storageState({ credentials: true })` |
+| `caFile` | Optional absolute path to a CA certificate inside `STACK_DIR` |
+
+Chromium maps the app hostname to loopback and restores the saved state
+in an instance-specific profile. For a private CA, install `certutil` and
+pass `caFile` to both `open({ url, caFile })` and `save(page, { caFile })`.
+Only the instance's Chromium profile trusts that CA.
