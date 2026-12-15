@@ -1,0 +1,123 @@
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { createInterface } from 'node:readline/promises'
+import { parse } from 'smol-toml'
+
+export const roles = ['serve', 'login', 'smoke', 'build', 'cli', 'down'] as const
+type Role = typeof roles[number]
+export type Tasks = Partial<Record<Role, string>>
+const config = '.stack.toml'
+const trustError = 'Untrusted mise.toml, run mise trust'
+
+function listing(runner: string, ...args: string[]) {
+  const result = spawnSync(runner, args, {
+    encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, maxBuffer: 16 * 1024 * 1024
+  })
+  if (result.status === 0 || (runner === 'make' && result.status === 1)) return result.stdout
+  if (runner === 'mise' && /trust/i.test(result.stderr)) throw new Error(trustError)
+  throw new Error(`Could not list ${runner} tasks`)
+}
+
+function checkTrust() {
+  if (/: untrusted$/m.test(listing('mise', 'trust', '--show'))) throw new Error(trustError)
+}
+
+function miseTasks(files: string[]): string[] {
+  if (!files.some(file => /^\.?mise(?:$|-tasks$|\..*toml$)/.test(file)) &&
+      !existsSync('.config/mise') && !existsSync('.config/mise.toml')) return []
+  checkTrust()
+  const tasks: { name: string, source: string }[] = JSON.parse(listing('mise', 'tasks', 'ls', '--local', '--json'))
+  return tasks.filter(task => resolve(task.source).startsWith(process.cwd() + '/')).map(task => task.name)
+}
+
+function justTasks(files: string[]): string[] {
+  if (!files.some(file => /^\.?justfile$/i.test(file))) return []
+  const { recipes, aliases } = JSON.parse(listing('just', '--dump', '--dump-format', 'json'))
+  return [...Object.keys(recipes), ...Object.keys(aliases)]
+}
+
+function makeTasks(files: string[]): string[] {
+  const file = ['GNUmakefile', 'makefile', 'Makefile'].find(name => files.includes(name))
+  if (!file) return []
+  const data = listing('make', '-qpRr', '-f', file, '--eval=.stack-list: ;', '.stack-list')
+  const targets = data.split('\n# Files\n')[1]?.split('\n# files hash-table')[0]
+  if (!targets) throw new Error('Could not list GNU Make targets')
+  return targets.split('\n\n').flatMap(entry => {
+    const match = /^([^.#\s:][^\s:]*):/.exec(entry.trimStart())
+    return match ? [match[1]] : []
+  })
+}
+
+export function discover(flags: Tasks) {
+  const files = readdirSync('.')
+  const runners = { just: justTasks(files), mise: miseTasks(files), make: makeTasks(files) }
+  const list = Object.entries(runners).map(([runner, tasks]) =>
+    `${runner}: ${tasks.sort().join(', ') || '(none)'}`).join('\n')
+  const source = existsSync(config) ? readFileSync(config, 'utf8') : ''
+  let saved
+  try {
+    saved = parse(source)
+  } catch {
+    throw new Error('Invalid .stack.toml')
+  }
+
+  const tasks: Tasks = {}
+  const errors = []
+  for (const role of roles) {
+    const mapping = flags[role] ?? saved[role]
+    const matches = Object.entries(runners).flatMap(([runner, names]) =>
+      names.filter(name => mapping === undefined ? name === role : runner + ':' + name === mapping)
+        .map(name => runner + ':' + name))
+    if (matches.length === 1) tasks[role] = matches[0]
+    else if (matches.length > 1) errors.push(`Ambiguous ${role}: ${matches.join(', ')}. Use --${role} runner:task`)
+    else if (mapping !== undefined || ['serve', 'login', 'smoke'].includes(role)) errors.push(`Missing ${role}. Use --${role} runner:task`)
+  }
+  if (errors.length) throw new Error([...errors, list].join('\n'))
+  return { tasks, list, source, mapped: flags.serve !== undefined || saved.serve !== undefined }
+}
+
+export async function confirmServe(project: ReturnType<typeof discover>) {
+  if (project.mapped) return
+  const serve = project.tasks.serve
+  if (!process.stdin.isTTY) throw new Error(`Refusing to run ${serve} as serve without a TTY. Use --yes or --serve ${serve}`)
+  const prompt = createInterface({ input: process.stdin, output: process.stderr })
+  const yes = async (question: string) => /^y(es)?$/i.test((await prompt.question(question + ' [y/N] ')).trim())
+  try {
+    if (!await yes(`run ${serve} as serve?`)) throw new Error('Cancelled')
+    if (await yes('save this mapping to .stack.toml?')) {
+      if (lstatSync(config, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error('Linked .stack.toml')
+      writeFileSync(config, `serve = ${JSON.stringify(serve)}\n` + project.source)
+    }
+  } finally {
+    prompt.close()
+  }
+}
+
+export function command(task: string) {
+  const separator = task.indexOf(':')
+  const runner = task.slice(0, separator)
+  const name = task.slice(separator + 1)
+  if (!['just', 'make', 'mise'].includes(runner) || !name || name.startsWith('-')) throw new Error('Invalid task')
+  if (runner === 'mise') return [runner, 'run', name]
+  return [runner, '--', name]
+}
+
+export async function runTask(task: string) {
+  const [runner, ...args] = command(task)
+  if (runner === 'mise') checkTrust()
+  const child = spawn(runner, args, { stdio: 'ignore', detached: true })
+  const stop = () => {
+    if (child.pid) process.kill(-child.pid, 'SIGTERM')
+  }
+  process.once('SIGTERM', stop)
+  process.once('SIGINT', stop)
+  try {
+    const [code] = await once(child, 'exit')
+    if (code !== 0) throw new Error(`${task} failed`)
+  } finally {
+    process.off('SIGTERM', stop)
+    process.off('SIGINT', stop)
+  }
+}

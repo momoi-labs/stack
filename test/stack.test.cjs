@@ -1,0 +1,147 @@
+const assert = require('node:assert/strict')
+const { execFileSync, spawnSync } = require('node:child_process')
+const { randomUUID } = require('node:crypto')
+const { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { basename, join } = require('node:path')
+const { test } = require('node:test')
+
+function project(t) {
+  const cwd = mkdtempSync(join(__dirname, 'project-'))
+  const id = 'stack-project-' + randomUUID()
+  const dir = join(process.env.XDG_RUNTIME_DIR, 'stack', id)
+  const env = { ...process.env, STACK_HEADLESS: '1', TMPDIR: cwd,
+    MISE_STATE_DIR: cwd + '/state', MISE_CONFIG_DIR: cwd + '/config',
+    MISE_CACHE_DIR: cwd + '/cache', MISE_DATA_DIR: cwd + '/data' }
+  delete env.MISE_TRUSTED_CONFIG_PATHS
+  const write = (file, text) => writeFileSync(join(cwd, file), text)
+  const run = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], { cwd, env, encoding: 'utf8' })
+  function ok(...args) {
+    const result = run(...args)
+    assert.equal(result.status, 0, result.stderr)
+    return result.stdout
+  }
+  function fails(...args) {
+    const result = run(...args)
+    assert.equal(result.status, 1, result.stdout)
+    return result.stderr
+  }
+  function trust() {
+    execFileSync('mise', ['trust'], { cwd, env, stdio: 'pipe' })
+  }
+  function active(name) {
+    return spawnSync('systemctl', ['--user', 'is-active', '--quiet', 'stack-' + id + '-' + name]).status === 0
+  }
+  t.after(() => {
+    if (existsSync(dir)) ok('down', id)
+    rmSync(cwd, { recursive: true, force: true })
+  })
+  return { cwd, id, dir, write, ok, fails, trust, active }
+}
+
+test('lists local tasks, rejects untrusted mise and reports every runner on a missing role', t => {
+  const p = project(t)
+  p.write('justfile', 'login:\n    true\n')
+  p.write('mise.toml', '[tasks.serve]\nrun = "true"\n')
+  p.write('Makefile', 'lint: check\n\ttrue\ncheck:\n\ttrue\n')
+  assert.match(p.fails('tasks'), /run mise trust/)
+  p.trust()
+  const error = p.fails('tasks')
+  assert.match(error, /Missing smoke/)
+  assert.match(error, /just: login/)
+  assert.match(error, /mise: serve/)
+  assert.match(error, /make: check, lint/)
+  p.write('Makefile', '.PHONY: smoke\nsmoke:\n\ttrue\n')
+  assert.match(p.ok('tasks'), /serve -> mise:serve\nlogin -> just:login\nsmoke -> make:smoke/)
+})
+
+test('rejects ambiguity and resolves explicit mappings, with flags first', t => {
+  const p = project(t)
+  p.write('justfile', 'serve:\n    true\nauth:\n    true\n')
+  p.write('Makefile', 'serve login smoke start:\n\ttrue\n')
+  assert.match(p.fails('tasks'), /Ambiguous serve: just:serve, make:serve/)
+  p.write('.stack.toml', 'serve = "make:start"\nlogin = "just:auth"\n')
+  assert.match(p.ok('tasks'), /serve -> make:start\nlogin -> just:auth/)
+  assert.match(p.ok('tasks', '--serve', 'just:serve'), /serve -> just:serve/)
+  assert.match(p.fails('tasks', '--serve', 'mise:missing'), /Missing serve/)
+})
+
+test('refuses attach, unknown IDs, missing CLI and unconfirmed serve before setup', t => {
+  const p = project(t)
+  p.write('Makefile', 'serve login smoke:\n\ttouch called\n')
+  assert.match(p.fails('browser', 'attach', p.id), /Instance not ready/)
+  for (const action of ['up', 'attach']) {
+    assert.match(p.fails('terminal', action, p.id), new RegExp(basename(p.cwd) + ' has no CLI'))
+  }
+  assert.match(p.fails('browser', 'up', '../escape'), /instance ID/)
+  assert.match(p.fails('browser', 'up', p.id), /without a TTY.*--yes/)
+  assert(!existsSync(p.cwd + '/called'))
+  assert(!existsSync(p.dir))
+  assert(!p.active('server'))
+})
+
+test('a mapped server that never writes url times out and stops', t => {
+  const p = project(t)
+  p.write('Makefile', 'start:\n\ttouch called\n\tsleep 60\nlogin smoke:\n\ttrue\n')
+  const started = Date.now()
+  const error = p.fails('browser', 'up', p.id, '--serve', 'make:start')
+  assert(Date.now() - started >= 15000)
+  assert.match(error, /did not write \$STACK_DIR\/url/)
+  assert.match(error, /make: login, smoke, start/)
+  assert(existsSync(p.cwd + '/called'))
+  assert(!p.active('server'))
+  assert(!existsSync(p.dir))
+})
+
+test('headless browser signs in, reuses the instance, restores the session and cleans up', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('mise.toml', '[tasks.serve]\nrun = "node app.cjs serve"\n')
+  p.trust()
+  p.write('justfile', 'login:\n    node app.cjs login\n')
+  p.write('Makefile', '.PHONY: build cli smoke down\nbuild cli smoke down:\n\tnode app.cjs $@\n')
+  assert.match(p.ok('browser', 'up', p.id, '--yes'), /browser ready/)
+  assert(p.active('server'))
+  assert(p.active('browser'))
+  assert(!p.active('terminal'))
+  assert(existsSync(p.dir + '/ready'))
+  assert.equal(statSync(p.dir).mode & 0o777, 0o700)
+  assert.equal(statSync(p.dir + '/browser.json').mode & 0o777, 0o600)
+  const saved = JSON.parse(readFileSync(p.dir + '/browser.json', 'utf8'))
+  assert.equal(saved.version, 1)
+  assert(saved.state.cookies.some(cookie => cookie.name === 'session'))
+  assert.equal(readFileSync(p.cwd + '/visits', 'utf8'), 'account\naccount\n')
+  assert.match(p.ok('browser', 'attach', p.id), /already running/)
+  assert.match(p.ok('smoke', p.id), /journal secret matches: 0\nargv secret matches: 0\nsmoke passed/)
+  assert.equal(readFileSync(p.cwd + '/visits', 'utf8'), 'account\naccount\naccount\n')
+  p.ok('down', p.id)
+  p.ok('down', p.id)
+  assert(!p.active('server'))
+  assert(!p.active('browser'))
+  assert(!existsSync(p.dir))
+  assert.equal(readFileSync(p.cwd + '/called', 'utf8'), 'build\nserve\nlogin\ncli\nsmoke\ndown\n')
+})
+
+test('down removes only Docker resources with the exact instance label, even after state loss', t => {
+  if (spawnSync('docker', ['info'], { stdio: 'ignore' }).status !== 0) {
+    return t.skip('Docker CLI or daemon unavailable')
+  }
+  const p = project(t)
+  const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: 'pipe' }).trim()
+  const label = 'stack.id=' + p.id
+  const other = p.id + '-other'
+  const image = docker('image', 'ls', '-q', 'alpine').split('\n')[0] || 'alpine:3.23'
+  t.after(() => {
+    spawnSync('docker', ['container', 'rm', '-f', p.id])
+    spawnSync('docker', ['volume', 'rm', p.id, other])
+    spawnSync('docker', ['network', 'rm', p.id])
+  })
+  docker('network', 'create', '--internal', '--ipv4=false', '--ipv6', '--label', label, p.id)
+  docker('volume', 'create', '--label', label, p.id)
+  docker('volume', 'create', '--label', label + '-other', other)
+  docker('create', '--label', label, '--name', p.id, '--network', p.id, '-v', p.id + ':/data', image, 'true')
+  p.ok('down', p.id)
+  for (const kind of ['container', 'network', 'volume']) {
+    assert.equal(docker(kind, 'ls', kind === 'container' ? '-aq' : '-q', '--filter', 'label=' + label), '')
+  }
+  assert.equal(docker('volume', 'ls', '-q', '--filter', 'label=' + label + '-other'), other)
+})
