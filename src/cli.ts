@@ -5,6 +5,8 @@ import { parseArgs } from 'node:util'
 import { down, instance, launch, smoke, withLock } from './instance'
 import { discover, optionalRoles, roles, type Tasks } from './tasks'
 
+const usage = 'Usage: stack browser|terminal up|attach <id> | smoke|down <id> | tasks'
+
 async function main() {
   process.umask(0o077)
   for (const key of ['DEBUG', 'PWDEBUG', 'NODE_DEBUG']) delete process.env[key]
@@ -12,11 +14,13 @@ async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
     options: {
+      help: { type: 'boolean', short: 'h' },
       yes: { type: 'boolean' },
       ...Object.fromEntries(roles.map(role => [role, { type: 'string' }]))
     }
   })
-  const { yes, ...flags }: { yes?: boolean } & Tasks = values
+  const { help, yes, ...flags }: { help?: boolean, yes?: boolean } & Tasks = values
+  if (help) return console.log(usage)
   const [action, arg, id] = positionals
   if (action === 'tasks' && positionals.length === 1) {
     const { tasks, list } = discover(flags)
@@ -33,7 +37,7 @@ async function main() {
     const t = instance(id)
     return withLock(t, () => launch(t, action, arg === 'attach', flags, !!yes))
   }
-  throw new Error('Usage: stack browser|terminal up|attach <id> | smoke|down <id> | tasks')
+  throw new Error(usage)
 }
 
 main().catch(error => {
