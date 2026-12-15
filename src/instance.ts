@@ -65,8 +65,8 @@ function create(t: Instance, tasks: Tasks) {
 }
 
 export async function down(t: Instance, keepLog?: string) {
-  stopServices()
   try {
+    stopServices()
     removeDockerResources()
   } finally {
     if (existsSync(t.dir)) await cleanup(t, load(t), lstatSync(t.marker).ino, keepLog)
@@ -79,6 +79,7 @@ function asError(error: unknown) {
 
 async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number, keepLog?: string) {
   let failure
+  const keep = [keepLog]
   if (existsSync(info.root) && info.tasks.down) {
     const retry = existsSync(join(t.dir, 'down.log'))
     try {
@@ -86,7 +87,7 @@ async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number
       await runTask('down', info.tasks.down)
     } catch (error) {
       failure = asError(error)
-      keepLog = error instanceof TaskFailure ? error.log : undefined
+      if (error instanceof TaskFailure) keep.push(error.log)
       if (retry) failure.message += `\nFix the task or remove ${t.dir}`
     }
   }
@@ -96,7 +97,7 @@ async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number
   if (!keepLog && !failure) return remove(t.dir)
   for (const name of readdirSync(t.dir)) {
     const path = join(t.dir, name)
-    if (path !== keepLog && path !== t.marker) remove(path)
+    if (!keep.includes(path) && path !== t.marker) remove(path)
   }
   if (failure) throw failure
   if (info.tasks.down) {
@@ -163,8 +164,7 @@ async function setup(t: Instance, window: Window, { tasks, list, urlTimeout }: R
     try {
       await down(t, error instanceof TaskFailure ? error.log : undefined)
     } catch (cleanupError) {
-      const original = error instanceof TaskFailure ? error.summary : asError(error).message
-      throw new Error(`${original}\n${asError(cleanupError).message}`)
+      throw new Error(`${asError(error).message}\n${asError(cleanupError).message}`)
     }
     throw error
   } finally {

@@ -104,10 +104,11 @@ code or signal, and log path. It saves stdout and stderr in
 After a failed setup, Stack stops the server and keeps the setup log
 until you run `stack down <id>` or start a new instance with the same ID.
 
-If the `down` task fails, Stack keeps only `down.log` and the `.stack`
-marker in `STACK_DIR`. Run `stack down <id>` to retry. If it keeps failing,
-fix the task and retry, or delete the directory shown in the error to
-free the ID.
+If the `down` task fails, Stack keeps only the logs and the `.stack`
+marker in `STACK_DIR`. It deletes `STACK_HOME`, `url` and `cli.env`, so the
+`down` task must not depend on them. Run `stack down <id>` to retry. If it
+keeps failing, fix the task and retry, or delete the directory shown in the
+error to free the ID.
 
 1. `build` runs in the foreground before the server starts. Use it for
    work that might exceed the server deadline.
