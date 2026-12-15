@@ -203,6 +203,14 @@ test('headless browser signs in, reuses the instance, restores the session and c
   assert.equal(readFileSync(p.cwd + '/called', 'utf8'), 'build\nserve\nlogin\ncli\nsmoke\ndown\n')
 })
 
+test('rejects resolver wildcards and rule separators in browser hostnames', () => {
+  const { hostFor } = require('../dist/helper')
+  for (const host of ['*', 'a,b']) {
+    assert.throws(() => hostFor('http://' + host + ':1/'), /Expected a local HTTP or HTTPS URL/)
+  }
+  assert.equal(hostFor('http://[::1]:1/'), '::1')
+})
+
 test('maps a .test hostname to loopback for login and the persistent browser', t => {
   const p = project(t)
   const host = 'console.' + p.id + '.test'

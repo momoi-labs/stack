@@ -22,8 +22,8 @@ export function hostFor(url: string) {
   if (typeof url !== 'string' || !URL.canParse(url)) throw new Error('Invalid browser URL')
   const target = new URL(url)
   const host = target.hostname.replace(/^\[|\]$/g, '')
-  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password ||
-      (isIP(host) && host !== '::1' && !host.startsWith('127.'))) {
+  const validHost = isIP(host) ? host === '::1' || host.startsWith('127.') : /^[a-z0-9.-]+$/.test(host)
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password || !validHost) {
     throw new Error('Expected a local HTTP or HTTPS URL')
   }
   return host
