@@ -73,19 +73,32 @@ export async function down(t: Instance, keepLog?: string) {
   }
 }
 
+function asError(error: unknown) {
+  return error instanceof Error ? error : new Error(String(error))
+}
+
 async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number, keepLog?: string) {
+  let failure
   if (existsSync(info.root) && info.tasks.down) {
-    process.chdir(info.root)
-    await runTask('down', info.tasks.down)
+    const retry = existsSync(join(t.dir, 'down.log'))
+    try {
+      process.chdir(info.root)
+      await runTask('down', info.tasks.down)
+    } catch (error) {
+      failure = asError(error)
+      keepLog = error instanceof TaskFailure ? error.log : undefined
+      if (retry) failure.message += `\nFix the task or remove ${t.dir}`
+    }
   }
   if (load(t).root !== info.root || lstatSync(t.marker).ino !== inode) throw new Error('Instance changed')
   rmSync(browserTmp(), { recursive: true, force: true })
   const remove = (path: string) => rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
-  if (!keepLog) return remove(t.dir)
+  if (!keepLog && !failure) return remove(t.dir)
   for (const name of readdirSync(t.dir)) {
     const path = join(t.dir, name)
     if (path !== keepLog && path !== t.marker) remove(path)
   }
+  if (failure) throw failure
   if (info.tasks.down) {
     writeFileSync(t.marker + '.tmp', JSON.stringify({ ...info, tasks: {} }), { flag: 'wx' })
     renameSync(t.marker + '.tmp', t.marker)
@@ -147,7 +160,12 @@ async function setup(t: Instance, window: Window, { tasks, list, urlTimeout }: R
     await open(t, window)
     checkInterrupted()
   } catch (error) {
-    await down(t, error instanceof TaskFailure ? error.log : undefined)
+    try {
+      await down(t, error instanceof TaskFailure ? error.log : undefined)
+    } catch (cleanupError) {
+      const original = error instanceof TaskFailure ? error.summary : asError(error).message
+      throw new Error(`${original}\n${asError(cleanupError).message}`)
+    }
     throw error
   } finally {
     process.off('SIGINT', interrupt)

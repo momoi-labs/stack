@@ -122,8 +122,12 @@ export function command(task: string) {
 }
 
 export class TaskFailure extends Error {
+  readonly summary: string
+
   constructor(role: Role, task: string, reason: string, readonly log: string) {
-    super(`${role} (${task}) failed with ${reason}; output: ${log}`)
+    const summary = `${role} (${task}) failed with ${reason}`
+    super(`${summary}; output: ${log}`)
+    this.summary = summary
   }
 }
 
