@@ -40,6 +40,7 @@ stack down demo
   `cli` task.
 - `smoke` checks the saved session and runs the project's headless check.
   It scans the units' journal and process arguments for saved session secrets.
+  It skips cookie and localStorage values shorter than 16 characters.
 - `down` stops the windows and server, removes labeled Docker resources,
   runs the optional cleanup task and deletes the private directory.
 
