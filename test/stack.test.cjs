@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const { execFileSync, spawnSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
-const { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs')
 const { basename, join } = require('node:path')
 const { test } = require('node:test')
 
@@ -169,6 +169,28 @@ test('keeps failed login output private until down', t => {
   assert.match(output, /rejected four short test words/)
   assert(!p.active('server'))
   p.ok('down', p.id)
+  assert(!existsSync(p.dir))
+})
+
+test('failed down keeps only its log and marker for retry and reports the setup error first', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve login smoke:\n\tnode app.cjs $@\n' +
+    'cli:\n\tmkdir -p "$$STACK_DIR/chromium/profile"\n\texit 1\nbad:\n\texit 3\n')
+  try {
+    const error = p.fails('browser', 'up', p.id, '--yes', '--cli', 'make:cli', '--down', 'make:bad')
+    assert.deepEqual(readdirSync(p.dir).sort(), ['.stack', 'down.log'])
+    assert(!p.active('server'))
+    assert.equal(error, 'stack: cli (make:cli) failed with exit code 2\n' +
+      `down (make:bad) failed with exit code 2; output: ${p.dir}/down.log\n`)
+    const retry = p.fails('down', p.id)
+    assert(retry.includes(`Fix the task or remove ${p.dir}`))
+    assert.deepEqual(readdirSync(p.dir).sort(), ['.stack', 'down.log'])
+  } finally {
+    p.write('Makefile', 'bad:\n\ttouch retried\n')
+  }
+  p.ok('down', p.id)
+  assert(existsSync(p.cwd + '/retried'))
   assert(!existsSync(p.dir))
 })
 

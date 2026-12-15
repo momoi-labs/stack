@@ -101,8 +101,13 @@ them out of arguments, environment variables, output and shell history.
 If a foreground task fails, Stack prints the role, runner and task, exit
 code or signal, and log path. It saves stdout and stderr in
 `$STACK_DIR/<role>.log` with mode 600. The log can contain secrets.
-After a failed setup, Stack stops the server and keeps the log until
-`stack down <id>` succeeds or a new setup replaces the instance.
+After a failed setup, Stack stops the server and keeps the setup log
+until you run `stack down <id>` or start a new instance with the same ID.
+
+If the `down` task fails, Stack keeps only `down.log` and the `.stack`
+marker in `STACK_DIR`. Run `stack down <id>` to retry. If it keeps failing,
+fix the task and retry, or delete the directory shown in the error to
+free the ID.
 
 1. `build` runs in the foreground before the server starts. Use it for
    work that might exceed the server deadline.
