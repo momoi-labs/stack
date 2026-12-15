@@ -86,17 +86,13 @@ export function removeDockerResources() {
   if (failure) throw failure
 }
 
-export function secretMatcher(state: ReturnType<typeof read>['state']) {
+export function checkSecrets(state: ReturnType<typeof read>['state']) {
   const secrets = [
     ...state.cookies.map(cookie => cookie.value).filter(value => value.length >= 16),
     ...(state.credentials || []).map(key => key.privateKey),
     ...state.origins.flatMap(origin => origin.localStorage.map(item => item.value).filter(value => value.length >= 16))
   ].filter(Boolean)
-  return (line: string) => secrets.some(key => line.includes(key))
-}
-
-export function checkSecrets(state: ReturnType<typeof read>['state']) {
-  const hasSecret = secretMatcher(state)
+  const hasSecret = (line: string) => secrets.some(key => line.includes(key))
   const journal = run('journalctl', '--user', ...services.flatMap(service => ['-u', unit(service)]), '--no-pager', '-o', 'cat')
   const pids = new Set([String(process.pid)])
   for (const service of services) {

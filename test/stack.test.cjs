@@ -5,11 +5,11 @@ const { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, w
 const { basename, join } = require('node:path')
 const { test } = require('node:test')
 
-function project(t, extraEnv = {}) {
+function project(t) {
   const cwd = mkdtempSync(join(__dirname, 'project-'))
   const id = 'stack-project-' + randomUUID()
   const dir = join(process.env.XDG_RUNTIME_DIR, 'stack', id)
-  const env = { ...process.env, ...extraEnv, STACK_HEADLESS: '1', TMPDIR: cwd,
+  const env = { ...process.env, STACK_HEADLESS: '1', TMPDIR: cwd,
     MISE_STATE_DIR: cwd + '/state', MISE_CONFIG_DIR: cwd + '/config',
     MISE_CACHE_DIR: cwd + '/cache', MISE_DATA_DIR: cwd + '/data' }
   delete env.MISE_TRUSTED_CONFIG_PATHS
@@ -138,39 +138,38 @@ test('reports a failed task while a background process still holds stderr', t =>
   const started = Date.now()
   const error = p.fails('browser', 'up', p.id, '--yes', '--build', 'make:build')
   assert(Date.now() - started < 3000)
-  assert.match(error, /make:build failed\nbuild stopped/)
-  assert(!existsSync(p.dir))
+  assert.equal(error, `stack: build (make:build) failed with exit code 2; output: ${p.dir}/build.log\n`)
+  assert.match(readFileSync(p.dir + '/build.log', 'utf8'), /^build stopped$/m)
 })
 
-test('filters login errors before a browser session exists', t => {
-  const p = project(t, { LOGIN_VALUE: 'from-environment' })
+test('keeps failed login output private until down', t => {
+  const p = project(t)
   copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
-  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nlogin:\n\tnode login.cjs\nsmoke:\n\ttrue\n')
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nauth:\n\tnode login.cjs\nsmoke:\n\ttrue\n')
   p.write('login.cjs', `
-    const { readFileSync, writeFileSync } = require('node:fs')
-    const { STACK_DIR, STACK_HOME, LOGIN_VALUE } = process.env
-    console.error('login rejected', readFileSync(STACK_DIR + '/password', 'utf8'))
-    writeFileSync(STACK_HOME + '/session', 'from-private-dir')
-    console.error('session rejected', readFileSync(STACK_HOME + '/session', 'utf8'))
-    console.error('access denied', LOGIN_VALUE)
-    console.error('{"api_key": "json-value"}')
-    console.error('X-API-Key: header-value')
-    console.error('postgres://u:pass@h')
-    console.error('-----BEGIN PRIVATE KEY-----')
-    console.error('MIIEvQIBADANBgkqhkiG9w0BAQEFAASC')
-    console.error('ABcdEg==')
-    console.error('-----END PRIVATE KEY-----')
-    console.error('rejected abcdefghijklmnopqrst again')
-    console.error('connection refused')
+    const { readFileSync, symlinkSync, writeFileSync } = require('node:fs')
+    const { STACK_DIR } = process.env
+    symlinkSync(process.cwd() + '/outside', STACK_DIR + '/login.log')
+    writeFileSync(STACK_DIR + '/passphrase', 'four short test words')
+    const passphrase = readFileSync(STACK_DIR + '/passphrase', 'utf8')
+    console.log('attempt', passphrase)
+    console.error('rejected', passphrase)
     process.exitCode = 1
   `)
-  const result = p.run('browser', 'up', p.id, '--yes')
+  const result = p.run('browser', 'up', p.id, '--yes', '--login', 'make:auth')
+  const log = p.dir + '/login.log'
   assert.equal(result.status, 1)
-  const output = result.stdout + result.stderr
-  assert(!/[a-f0-9]{64}|from-private-dir|from-environment|json-value|header-value|u:pass|MIIEvQ|ABcdEg|abcdefghijklmnopqrst/.test(output))
-  assert.match(output, /make:login failed/)
-  assert.match(output, /rejected \[redacted\] again/)
-  assert.match(output, /connection refused/)
+  assert.equal(result.stdout, '')
+  assert.equal(result.stderr, `stack: login (make:auth) failed with exit code 2; output: ${log}\n`)
+  assert(!existsSync(p.cwd + '/outside'))
+  assert.equal(statSync(p.dir).mode & 0o777, 0o700)
+  assert.equal(statSync(log).mode & 0o777, 0o600)
+  const output = readFileSync(log, 'utf8')
+  assert.match(output, /attempt four short test words/)
+  assert.match(output, /rejected four short test words/)
+  assert(!p.active('server'))
+  p.ok('down', p.id)
+  assert(!existsSync(p.dir))
 })
 
 test('headless browser signs in, reuses the instance, restores the session and cleans up', t => {

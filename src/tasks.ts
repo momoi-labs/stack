@@ -1,13 +1,14 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
-import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync, closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync,
+  renameSync, rmSync, writeFileSync
+} from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import { stripVTControlCharacters } from 'node:util'
 import { parse } from 'smol-toml'
-import { read } from './helper'
-import { secretMatcher } from './services'
 
 export const roles = ['serve', 'login', 'smoke', 'build', 'cli', 'down'] as const
 type Role = typeof roles[number]
@@ -120,66 +121,57 @@ export function command(task: string) {
   return [runner, '--', name]
 }
 
-function savedSecrets() {
-  const secrets = new Set(Object.values(process.env).filter((value): value is string => !!value))
-  function collect(dir: string) {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const file = join(dir, entry.name)
-      if (entry.isDirectory()) collect(file)
-      if (!entry.isFile()) continue
-      const text = readFileSync(file, 'utf8')
-      for (const token of text.match(/\S{16,}/g) || []) secrets.add(token)
-      for (const token of text.match(/[^\s"'=:,{}]{16,}/g) || []) secrets.add(token)
-    }
-  }
-  try {
-    const dir = process.env.STACK_DIR!
-    collect(dir)
-    const session = existsSync(join(dir, 'browser.json')) && secretMatcher(read().state)
-    return (line: string) => {
-      if (session && session(line)) return true
-      for (const secret of secrets) if (line.includes(secret)) return true
-      return false
-    }
-  } catch {
-    return () => true
+export class TaskFailure extends Error {
+  constructor(role: Role, task: string, reason: string, readonly log: string) {
+    super(`${role} (${task}) failed with ${reason}; output: ${log}`)
   }
 }
 
-export async function runTask(task: string) {
+export async function runTask(role: Role, task: string) {
   const [runner, ...args] = command(task)
   if (runner === 'mise') checkTrust()
-  const before = savedSecrets()
-  const child = spawn(runner, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true })
-  const tail: string[] = []
-  let pem = false
-  createInterface({ input: child.stderr, crlfDelay: Infinity }).on('line', line => {
-    line = stripVTControlCharacters(line)
-    if (line.includes('-----BEGIN ')) pem = true
-    tail.push(pem ? '[redacted]' : line)
-    if (line.includes('-----END ')) pem = false
-    if (tail.length > 20) tail.shift()
-  })
+  const dir = process.env.STACK_DIR!
+  if (realpathSync(dir) !== dir || (lstatSync(dir).mode & 0o777) !== 0o700) throw new Error('Invalid instance directory')
+  const log = join(dir, role + '.log')
+  const tmp = log + '.' + randomUUID()
+  const fd = openSync(tmp, 'wx', 0o600)
+  const child = spawn(runner, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+  const streams = [child.stdout, child.stderr]
+  let writeError: unknown
+  for (const stream of streams) {
+    stream.on('data', chunk => {
+      if (writeError) return
+      try {
+        writeFileSync(fd, chunk)
+      } catch (error) {
+        writeError = error
+      }
+    })
+  }
   const stop = () => {
     if (child.pid && child.exitCode === null && child.signalCode === null) process.kill(-child.pid, 'SIGTERM')
   }
   process.once('SIGTERM', stop)
   process.once('SIGINT', stop)
   try {
-    const [code] = await once(child, 'exit')
-    if (!child.stderr.closed) {
-      await Promise.race([once(child.stderr, 'close'), delay(500, undefined, { ref: false })])
-      child.stderr.destroy()
-    }
+    const [code, signal] = await once(child, 'exit')
+    const drained = streams.filter(stream => !stream.closed).map(stream => once(stream, 'close'))
+    await Promise.race([Promise.all(drained), delay(500, undefined, { ref: false })])
     if (code !== 0) {
-      const after = savedSecrets()
-      const sensitive = /(?:authorization|cookie|password|secret|token|key)["']?\s*[:=]|bearer\s+|:\/\/[^\s/?#]*@/i
-      const lines = tail.map(line => before(line) || after(line) || sensitive.test(line)
-        ? '[redacted]' : line.replace(/[A-Za-z0-9+/_=.-]{20,}/g, '[redacted]'))
-      throw new Error([`${task} failed`, ...lines].join('\n'))
+      if (writeError) throw writeError
+      const file = lstatSync(tmp)
+      if (realpathSync(tmp) !== tmp || file.ino !== fstatSync(fd).ino || (file.mode & 0o777) !== 0o600) {
+        throw new Error('Task log changed')
+      }
+      renameSync(tmp, log)
+      const reason = signal ? 'signal ' + signal : 'exit code ' + code
+      throw new TaskFailure(role, task, reason, log)
     }
   } finally {
     process.off('SIGTERM', stop)
     process.off('SIGINT', stop)
+    for (const stream of streams) stream.destroy()
+    closeSync(fd)
+    rmSync(tmp, { force: true })
   }
 }

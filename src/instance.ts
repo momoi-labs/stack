@@ -1,10 +1,10 @@
 import { once } from 'node:events'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { browserTmp, hostFor, read } from './helper'
 import { active, checkSecrets, checkUnused, removeDockerResources, start, stopServices, waitFor, type Window } from './services'
-import { command, confirmServe, discover, optionalRoles, runTask, type Flags, type Tasks } from './tasks'
+import { command, confirmServe, discover, optionalRoles, runTask, TaskFailure, type Flags, type Tasks } from './tasks'
 import { cliConfig } from './window'
 
 export function instance(id: string) {
@@ -64,25 +64,31 @@ function create(t: Instance, tasks: Tasks) {
   process.env.TMPDIR = t.dir
 }
 
-export async function down(t: Instance) {
+export async function down(t: Instance, keepLog?: string) {
   stopServices()
   try {
     removeDockerResources()
   } finally {
-    if (existsSync(t.dir)) await cleanup(t, load(t), lstatSync(t.marker).ino)
+    if (existsSync(t.dir)) await cleanup(t, load(t), lstatSync(t.marker).ino, keepLog)
   }
 }
 
-async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number) {
-  try {
-    if (existsSync(info.root) && info.tasks.down) {
-      process.chdir(info.root)
-      await runTask(info.tasks.down)
-    }
-  } finally {
-    if (load(t).root !== info.root || lstatSync(t.marker).ino !== inode) throw new Error('Instance changed')
-    rmSync(browserTmp(), { recursive: true, force: true })
-    rmSync(t.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number, keepLog?: string) {
+  if (existsSync(info.root) && info.tasks.down) {
+    process.chdir(info.root)
+    await runTask('down', info.tasks.down)
+  }
+  if (load(t).root !== info.root || lstatSync(t.marker).ino !== inode) throw new Error('Instance changed')
+  rmSync(browserTmp(), { recursive: true, force: true })
+  const remove = (path: string) => rmSync(path, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  if (!keepLog) return remove(t.dir)
+  for (const name of readdirSync(t.dir)) {
+    const path = join(t.dir, name)
+    if (path !== keepLog && path !== t.marker) remove(path)
+  }
+  if (info.tasks.down) {
+    writeFileSync(t.marker + '.tmp', JSON.stringify({ ...info, tasks: {} }), { flag: 'wx' })
+    renameSync(t.marker + '.tmp', t.marker)
   }
 }
 
@@ -95,7 +101,7 @@ export async function smoke(t: Instance, flags: Flags) {
   if (current?.root !== process.cwd() || !ready(t)) throw new Error('Instance not ready')
   const { tasks } = discover({ ...current.tasks, ...flags })
   const { state } = read()
-  await runTask(tasks.smoke!)
+  await runTask('smoke', tasks.smoke!)
   checkSecrets(state)
   console.log('smoke passed')
 }
@@ -122,17 +128,17 @@ async function setup(t: Instance, window: Window, { tasks, list, urlTimeout }: R
   process.on('SIGINT', interrupt)
   process.on('SIGTERM', interrupt)
   try {
-    if (tasks.build) await runTask(tasks.build)
+    if (tasks.build) await runTask('build', tasks.build)
     checkInterrupted()
     start('server', command(tasks.serve!))
     const duration = urlTimeout === 1 ? '1 second' : urlTimeout + ' seconds'
     await waitFor(t.url, 'server', `${tasks.serve} did not write $STACK_DIR/url within ${duration}\n${list}`, urlTimeout)
     hostFor(readFileSync(t.url, 'utf8').trim())
     checkInterrupted()
-    await runTask(tasks.login!)
+    await runTask('login', tasks.login!)
     read()
     if (tasks.cli) {
-      await runTask(tasks.cli)
+      await runTask('cli', tasks.cli)
       cliConfig()
     }
     checkInterrupted()
@@ -141,7 +147,7 @@ async function setup(t: Instance, window: Window, { tasks, list, urlTimeout }: R
     await open(t, window)
     checkInterrupted()
   } catch (error) {
-    await down(t)
+    await down(t, error instanceof TaskFailure ? error.log : undefined)
     throw error
   } finally {
     process.off('SIGINT', interrupt)

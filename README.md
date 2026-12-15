@@ -97,10 +97,12 @@ Every task receives these environment variables.
 Keep files small. The runtime directory usually lives in memory. Pass
 secrets on stdin or store them in mode 600 files under `STACK_DIR`. Keep
 them out of arguments, environment variables, output and shell history.
-If a foreground task fails, Stack prints its last 20 stderr lines. It
-filters credentials, long tokens, task environment values and tokens of
-16 or more characters from files under `STACK_DIR`. Short or transformed
-secrets can still appear in errors.
+
+If a foreground task fails, Stack prints the role, runner and task, exit
+code or signal, and log path. It saves stdout and stderr in
+`$STACK_DIR/<role>.log` with mode 600. The log can contain secrets.
+After a failed setup, Stack stops the server and keeps the log until
+`stack down <id>` succeeds or a new setup replaces the instance.
 
 1. `build` runs in the foreground before the server starts. Use it for
    work that might exceed the server deadline.
