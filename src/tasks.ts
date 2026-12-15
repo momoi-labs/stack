@@ -3,6 +3,7 @@ import { once } from 'node:events'
 import { chmodSync, existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { stripVTControlCharacters } from 'node:util'
 import { parse } from 'smol-toml'
 import { read } from './helper'
@@ -159,12 +160,16 @@ export async function runTask(task: string) {
     if (tail.length > 20) tail.shift()
   })
   const stop = () => {
-    if (child.pid) process.kill(-child.pid, 'SIGTERM')
+    if (child.pid && child.exitCode === null && child.signalCode === null) process.kill(-child.pid, 'SIGTERM')
   }
   process.once('SIGTERM', stop)
   process.once('SIGINT', stop)
   try {
-    const [code] = await once(child, 'close')
+    const [code] = await once(child, 'exit')
+    if (!child.stderr.closed) {
+      await Promise.race([once(child.stderr, 'close'), delay(500, undefined, { ref: false })])
+      child.stderr.destroy()
+    }
     if (code !== 0) {
       const after = savedSecrets()
       const sensitive = /(?:authorization|cookie|password|secret|token|key)["']?\s*[:=]|bearer\s+|:\/\/[^\s/?#]*@/i
