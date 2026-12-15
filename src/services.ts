@@ -44,8 +44,8 @@ export function start(service: Service, command: string[]) {
     ...keys.filter(key => process.env[key]).map(key => '--setenv=' + key), '--', ...command)
 }
 
-export async function waitFor(file: string, service: Service, error: string) {
-  const deadline = Date.now() + 15000
+export async function waitFor(file: string, service: Service, error: string, timeoutSeconds = 15) {
+  const deadline = Date.now() + timeoutSeconds * 1000
   while (!process.exitCode && Date.now() < deadline && active(service)) {
     if (existsSync(file)) return
     await delay(100)

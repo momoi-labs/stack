@@ -76,9 +76,12 @@ down = "mise:cleanup"
 
 When Stack finds `serve` by name, it asks `run <runner>:<task> as serve? [y/N]`
 and offers to save the mapping. Without a TTY, pass an explicit mapping or
-use `--yes` after checking that the task starts a disposable server. Every
-server has 15 seconds to write `$STACK_DIR/url`. If it misses the deadline,
-Stack stops the unit and lists the available tasks.
+use `--yes` after checking that the task starts a disposable server.
+
+By default, the server has 15 seconds to write `$STACK_DIR/url`. Set
+`url-timeout = 60` in `.stack.toml` to allow a minute. Override it for one
+run with `--url-timeout <seconds>`. Use a positive number. If the server
+misses the deadline, Stack stops the unit and lists the available tasks.
 
 ## Project contract v1
 

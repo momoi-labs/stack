@@ -11,6 +11,7 @@ import { secretMatcher } from './services'
 export const roles = ['serve', 'login', 'smoke', 'build', 'cli', 'down'] as const
 type Role = typeof roles[number]
 export type Tasks = Partial<Record<Role, string>>
+export type Flags = Tasks & { 'url-timeout'?: string }
 export const optionalRoles = new Set<Role>(['build', 'cli', 'down'])
 const config = '.stack.toml'
 const trustError = 'Untrusted mise.toml, run mise trust'
@@ -57,7 +58,7 @@ function makeTasks(files: string[]): string[] {
   return [...targets]
 }
 
-export function discover(flags: Tasks) {
+export function discover(flags: Flags) {
   const files = readdirSync('.')
   const runners = { just: justTasks(files), mise: miseTasks(files), make: makeTasks(files) }
   const list = Object.entries(runners).map(([runner, tasks]) =>
@@ -70,6 +71,10 @@ export function discover(flags: Tasks) {
     throw new Error('Invalid .stack.toml')
   }
 
+  const urlTimeout = flags['url-timeout'] === undefined ? saved['url-timeout'] ?? 15 : Number(flags['url-timeout'])
+  if (typeof urlTimeout !== 'number' || !Number.isFinite(urlTimeout * 1000) || urlTimeout <= 0) {
+    throw new Error('url-timeout must be a positive number of seconds')
+  }
   const tasks: Tasks = {}
   const errors = []
   for (const role of roles) {
@@ -83,7 +88,7 @@ export function discover(flags: Tasks) {
     else errors.push(`Missing ${role}. Use --${role} runner:task`)
   }
   if (errors.length) throw new Error([...errors, list].join('\n'))
-  return { tasks, list, source, mapped: flags.serve !== undefined || saved.serve !== undefined }
+  return { tasks, list, source, urlTimeout, mapped: flags.serve !== undefined || saved.serve !== undefined }
 }
 
 export async function confirmServe(project: ReturnType<typeof discover>) {
