@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const { execFileSync, spawnSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
-const { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs')
 const { basename, join } = require('node:path')
 const { test } = require('node:test')
 
@@ -35,7 +35,7 @@ function project(t) {
     if (existsSync(dir)) ok('down', id)
     rmSync(cwd, { recursive: true, force: true })
   })
-  return { cwd, id, dir, write, run, ok, fails, trust, active }
+  return { cwd, id, dir, env, write, run, ok, fails, trust, active }
 }
 
 test('prints usage on stdout for both help flags outside a project', t => {
@@ -254,27 +254,55 @@ test('maps a .test hostname to loopback for login and the persistent browser', t
   assert.equal(readFileSync(p.cwd + '/visits', 'utf8'), 'account\naccount\n')
 })
 
-test('down removes only Docker resources with the exact instance label, even after state loss', t => {
+const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: 'pipe' }).trim()
+
+function dockerProject(t) {
   if (spawnSync('docker', ['info'], { stdio: 'ignore' }).status !== 0) {
     return t.skip('Docker CLI or daemon unavailable')
   }
   const p = project(t)
-  const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: 'pipe' }).trim()
   const label = 'stack.id=' + p.id
-  const other = p.id + '-other'
   const image = docker('image', 'ls', '-q', 'alpine').split('\n')[0] || 'alpine:3.23'
   t.after(() => {
     spawnSync('docker', ['container', 'rm', '-f', p.id])
-    spawnSync('docker', ['volume', 'rm', p.id, other])
+    spawnSync('docker', ['volume', 'rm', p.id])
     spawnSync('docker', ['network', 'rm', p.id])
   })
   docker('network', 'create', '--internal', '--ipv4=false', '--ipv6', '--label', label, p.id)
   docker('volume', 'create', '--label', label, p.id)
-  docker('volume', 'create', '--label', label + '-other', other)
   docker('create', '--label', label, '--name', p.id, '--network', p.id, '-v', p.id + ':/data', image, 'true')
+  return p
+}
+
+function checkDockerCleanup(p) {
   p.ok('down', p.id)
   for (const kind of ['container', 'network', 'volume']) {
-    assert.equal(docker(kind, 'ls', kind === 'container' ? '-aq' : '-q', '--filter', 'label=' + label), '')
+    assert.equal(docker(kind, 'ls', kind === 'container' ? '-aq' : '-q', '--filter', 'label=stack.id=' + p.id), '')
   }
-  assert.equal(docker('volume', 'ls', '-q', '--filter', 'label=' + label + '-other'), other)
+}
+
+test('down removes only Docker resources with the exact instance label, even after state loss', t => {
+  const p = dockerProject(t)
+  if (!p) return
+  const other = p.id + '-other'
+  t.after(() => spawnSync('docker', ['volume', 'rm', other]))
+  docker('volume', 'create', '--label', 'stack.id=' + other, other)
+  checkDockerCleanup(p)
+  assert.equal(docker('volume', 'ls', '-q', '--filter', 'label=stack.id=' + other), other)
+})
+
+test('down retries while a Docker container still holds its volume', t => {
+  const p = dockerProject(t)
+  if (!p) return
+  p.write('docker', `#!/bin/sh
+if [ "$1 $2" = "container rm" ]; then
+  rm "$0"
+  exit 1
+fi
+PATH=\${PATH#*:} exec docker "$@"
+`)
+  chmodSync(p.cwd + '/docker', 0o700)
+  p.env.PATH = p.cwd + ':' + p.env.PATH
+  checkDockerCleanup(p)
+  assert(!existsSync(p.cwd + '/docker'))
 })

@@ -75,15 +75,21 @@ export function stopServices() {
 }
 
 export function removeDockerResources() {
+  const deadline = Date.now() + 10_000
   let failure
-  for (const { kind, ids } of dockerResources()) {
-    try {
-      if (ids.length) run('docker', kind, 'rm', ...(kind === 'container' ? ['-f'] : []), ...ids)
-    } catch (error) {
-      failure = error
+  while (true) {
+    const resources = dockerResources().filter(resource => resource.ids.length)
+    if (!resources.length) return
+    if (Date.now() >= deadline) throw failure ?? new Error('Docker resources still in use')
+    for (const { kind, ids } of resources) {
+      try {
+        run('docker', kind, 'rm', ...(kind === 'container' ? ['-f'] : []), ...ids)
+      } catch (error) {
+        failure = error
+      }
     }
+    run('sleep', '0.1')
   }
-  if (failure) throw failure
 }
 
 export function checkSecrets(state: ReturnType<typeof read>['state']) {

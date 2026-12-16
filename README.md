@@ -42,6 +42,7 @@ stack down demo
   It skips cookie and localStorage values shorter than 16 characters.
 - `down` stops the windows and server, removes labeled Docker resources,
   runs the optional cleanup task and deletes the private directory.
+  It retries Docker cleanup for up to 10 seconds while labeled resources remain.
 
 Only one setup can run per ID. If setup stopped halfway or the server
 died, run `up` again to discard the old instance and start over.
