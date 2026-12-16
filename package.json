@@ -2,6 +2,14 @@
   "name": "@momoi-labs/stack",
   "version": "0.1.0",
   "description": "Start a disposable project and open a signed-in browser or terminal",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/momoi-labs/stack.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "stack": "dist/cli.js"
   },
@@ -11,6 +19,7 @@
   },
   "scripts": {
     "build": "tsc && chmod +x dist/cli.js",
+    "prepack": "npm run build",
     "test": "node --test test/*.test.cjs"
   },
   "dependencies": {
