@@ -161,3 +161,9 @@ the saved state in a profile for that instance.
 For a private CA, install `certutil` and
 pass `caFile` to both `open({ url, caFile })` and `save(page, { caFile })`.
 Only the instance's Chromium profile trusts that CA.
+
+## Contribute
+
+Run `npx changeset` for user-facing changes. See the
+[release guide](docs/releases.md) for exceptions, the version PR and
+how to retry a release.

@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Check for a new changeset
+        if: >-
+          github.event_name == 'push' ||
+          (github.event_name == 'pull_request' &&
+           (github.head_ref != 'changeset-release/main' ||
+            github.event.pull_request.head.repo.full_name != github.repository))
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && { [[ "$BASE" =~ ^0*$ ]] || ! git cat-file -e "$BASE"; }; then
+            BASE=HEAD^
+          fi
+          node scripts/check-changeset.cjs "$BASE"
+      - run: npm run build
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          working_directory: ${{ runner.temp }}
+          tool_versions: just 1.58.0
+      - run: npx playwright-core install --with-deps chromium
+      - name: Start the systemd user session
+        run: |
+          sudo loginctl enable-linger "$USER"
+          runtime="/run/user/$(id -u)"
+          for ((i=0; i<30; i++)); do
+            [[ -S "$runtime/bus" ]] && break
+            sleep 1
+          done
+          [[ -S "$runtime/bus" ]] || { echo "Timed out waiting for $runtime/bus" >&2; exit 1; }
+          echo "XDG_RUNTIME_DIR=$runtime" >> "$GITHUB_ENV"
+      - run: npm test
+        env:
+          MISE_PARANOID: config
