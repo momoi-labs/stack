@@ -36,9 +36,10 @@ jobs:
           node scripts/check-changeset.cjs "$BASE"
       - run: npm run build
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          working_directory: ${{ runner.temp }}
-          tool_versions: just 1.58.0
+      - name: Install just outside the mise shims
+        run: |
+          mise install just@1.58.0
+          mise where just@1.58.0 >> "$GITHUB_PATH"
       - run: npx playwright-core install --with-deps chromium
       - name: Start the systemd user session
         run: |
