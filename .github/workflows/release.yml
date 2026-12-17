@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: Create the tag and GitHub Release for the existing npm version 0.1.0
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: ci
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check npm support for trusted publishing
+        run: |
+          version=$(npm --version)
+          if ! dpkg --compare-versions "$version" ge 11.5.1; then
+            echo "Trusted publishing requires npm 11.5.1 or later, found $version" >&2
+            exit 1
+          fi
+      - run: npm ci --ignore-scripts
+      - name: Publish and create the GitHub Release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          BACKFILL: ${{ inputs.backfill }}
+        run: node scripts/release.cjs
