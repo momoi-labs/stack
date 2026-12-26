@@ -1,6 +1,6 @@
 ---
 name: stack
-description: Start, check, debug or tear down a disposable project instance with the @momoi-labs/stack CLI. Use also when adding .stack.toml and Project contract v1 tasks to a repository.
+description: Use when the user says "start a stack" or "create and start a stack for this project". Also use to check, debug, or tear down a stack with @momoi-labs/stack or to add .stack.toml and Project contract v1 tasks.
 ---
 
 # Run a project with Stack
