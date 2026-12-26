@@ -18,6 +18,15 @@ Stack needs Linux, Node.js 22.16 or later, a systemd user session and the
 runners your project uses. Chromium uses `PLAYWRIGHT_BROWSERS_PATH`, which
 defaults to `~/.cache/ms-playwright`. Terminal sessions need Ghostty and Bash.
 
+## Agent skill
+
+Install the [Stack skill](skills/stack/SKILL.md) to help an agent run and
+debug instances or add Project contract v1 tasks to a repository.
+
+```sh
+npx skills add momoi-labs/stack
+```
+
 ## Run a project
 
 Review the project's tasks before you run them. Use the same checkout and
