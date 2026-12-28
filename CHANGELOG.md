@@ -1,5 +1,12 @@
 # @momoi-labs/stack
 
+## 0.3.0
+
+### Minor Changes
+
+- 1a76a92: Close persistent Chromium contexts when their last page closes, focus or reopen browser windows on `open` and `browser attach`, add `stack rex attach <id>` (with `stack rex <id>` and `stack attach rex|browser|terminal <id>`), allow `stack smoke <id>` from any directory, report the conflicting checkout path on `up`, warn on `down` when a mapped cleanup task is skipped because the checkout was removed, and add `-C` / `--cwd <dir>` for `up` and `tasks`.
+- c17e9d7: Add `stack up <id>` for headless instances without a browser, and `--target <name>` to run smoke and cleanup tasks on a remote host over SSH, optionally with a Stack-managed reverse tunnel (`tunnel-port`) that exposes the instance URL on the host.
+
 ## 0.2.0
 
 ### Minor Changes
