@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import type { BrowserContext, Page } from 'playwright-core'
 import { displayEnv, show } from './helper'
 
 export function cliConfig() {
@@ -43,12 +44,35 @@ async function terminal() {
   process.exitCode = code || 0
 }
 
+export function watchPages(context: BrowserContext, graceMs = 250) {
+  let closeTimer: ReturnType<typeof setTimeout> | undefined
+  const maybeClose = () => {
+    if (closeTimer) clearTimeout(closeTimer)
+    if (context.pages().length > 0) return
+    closeTimer = setTimeout(() => {
+      if (context.pages().length === 0) void context.close().catch(() => {})
+    }, graceMs)
+    closeTimer.unref()
+  }
+  const watchPage = (page: Page) => {
+    if (closeTimer) {
+      clearTimeout(closeTimer)
+      closeTimer = undefined
+    }
+    page.on('close', maybeClose)
+  }
+  for (const page of context.pages()) watchPage(page)
+  context.on('page', watchPage)
+  maybeClose()
+}
+
 async function launch() {
   const dir = process.env.STACK_DIR
   if (!dir || !existsSync(dir + '/ready')) throw new Error('Instance not ready')
   if (process.argv[2] === 'terminal') return terminal()
   const { context } = await show()
   writeFileSync(dir + '/visible', process.env.STACK_HEADLESS === '1' ? 'headless\n' : 'visible\n')
+  watchPages(context)
   await context.waitForEvent('close', { timeout: 0 })
 }
 

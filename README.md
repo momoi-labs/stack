@@ -30,36 +30,45 @@ npx skills add momoi-labs/stack
 
 ## Run a project
 
-Review the project's tasks before you run them. Run `tasks`, `up` and
-`smoke` from the project checkout, using the same checkout and ID for each
-command. `list` (`ps`), `open`, `browser attach`, `terminal attach`, `logs`
-and `down` work from any directory. IDs start with a lowercase letter or
-digit and can contain lowercase letters, digits and hyphens, up to 50
-characters.
+Review the project's tasks before you run them. Run `tasks` and `up` from
+the project checkout, or pass `-C <dir>` / `--cwd <dir>` to target another
+directory. Once an instance exists, `list` (`ps`), `open`, `browser attach`,
+`terminal attach`, `rex [attach]` (`attach rex`), `logs`, `smoke` and `down`
+all work from any directory. IDs start with a lowercase letter or digit and
+can contain lowercase letters, digits and hyphens, up to 50 characters.
 
 ```sh
 stack tasks
 stack browser up demo
 stack open demo
 stack terminal attach demo
+stack rex attach demo
 stack list
 stack logs -f demo
-stack logs --rex demo
 stack smoke demo
 stack down demo
 ```
 
-- `browser up` and `terminal up` start the instance or reuse a ready one.
-  Each opens only the requested window. Closing a window leaves the server
-  running. Set `STACK_HEADLESS=1` to run the browser without a visible window.
+- `browser up` and `terminal up` start the instance or reuse a ready one
+  from the same project directory. If the ID already belongs to another
+  checkout, Stack refuses to reuse or replace it and prints that path.
+  Each opens only the requested window. Closing a window closes the browser
+  unit and leaves the server running. Set `STACK_HEADLESS=1` to run the
+  browser without a visible window.
   Pass `--rex` (or set `STACK_REX=1` or `rex = true` in
   `~/.config/stack/config.toml`) to also open the local `stack-apps` Rex
   window during setup; pass `--no-rex` to skip it for a single run.
-- `open <id>` and `browser attach <id>` reopen or focus the signed-in browser
-  window on a ready instance from any directory. If the browser was started
-  with `STACK_HEADLESS=1`, running `open` or `browser attach` without
-  `STACK_HEADLESS=1` restarts it visibly. `terminal attach <id>` opens
-  or reuses the CLI terminal from any directory when `cli` was mapped at setup.
+- `open <id>` and `browser attach <id>` (alias `attach browser <id>`) reopen
+  or focus the signed-in browser window on a ready instance from any
+  directory. If the browser was started with `STACK_HEADLESS=1` or its window
+  is no longer present, running `open` or `browser attach` without
+  `STACK_HEADLESS=1` restarts it visibly. `terminal attach <id>` (alias
+  `attach terminal <id>`) opens or focuses the CLI terminal from any
+  directory when `cli` was mapped at setup.
+- `rex [attach] <id>` (alias `attach rex <id>`) opens or focuses the instance's
+  three-pane Rex window (`commands`, `bootstrap`, `app`) in `stack-apps` from
+  any directory (same panel as `stack logs --rex <id>`; accepts `-n` and
+  `--log-format`).
 - `list` (alias `ps`) lists stack instances from any directory with ID,
   status (`running`, `starting`, `failed`, `stopped`), active or failed units,
   live URL and project checkout path. Pass `--json` for machine-readable output.
@@ -79,7 +88,8 @@ stack down demo
   window unit logs,
   `--role <role>` for a task log (`build`, `login`, `cli`, `smoke`, `down`,
   `serve`), or `--journal` to read the systemd unit journal directly.
-- `smoke` checks the saved session and runs the project's headless check.
+- `smoke` works from any directory, checking the saved session and running
+  the project's headless check in the recorded checkout.
   It scans the units' journal and process arguments for saved session secrets.
   It skips cookie and localStorage values shorter than 16 characters.
 - `down` works from any directory using the recorded instance metadata in
@@ -87,6 +97,9 @@ stack down demo
   resources, runs the optional cleanup task in the recorded checkout, deletes
   the private directory, and finally closes the instance's window in the
   `stack-apps` Rex session (ending `stack-apps` when its last window closes).
+  If the original checkout was already removed, `down` still stops units,
+  removes labeled Docker resources, closes the Rex window and deletes the
+  private directory (skipping a mapped `down` task with a warning).
   It retries Docker cleanup for up to 10 seconds while labeled resources
   remain.
 

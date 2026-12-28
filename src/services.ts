@@ -1,6 +1,6 @@
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, realpathSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { read } from './helper'
@@ -33,6 +33,75 @@ function status(service: Service) {
 
 export function active(service: Service) {
   return status(service)?.ActiveState === 'active'
+}
+
+export function unitHasEnv(service: Service, entry: string) {
+  if (!status(service)) return false
+  const output = run('systemctl', '--user', 'show', '-p', 'Environment', '--value', unit(service))
+  return output.split(/\s+/).includes(entry)
+}
+
+function servicePids(service: Service): Set<number> {
+  const mainPid = status(service)?.MainPID
+  if (!mainPid || mainPid === '0') return new Set()
+  const pids = new Set([mainPid])
+  const parents = run('ps', '-u', String(process.getuid!()), '-o', 'pid=,ppid=')
+    .split('\n')
+    .map(line => line.trim().split(/\s+/))
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const [child, parent] of parents) {
+      if (child && parent && pids.has(parent) && !pids.has(child)) {
+        pids.add(child)
+        changed = true
+      }
+    }
+  }
+  return new Set([...pids].map(Number).filter(Number.isFinite))
+}
+
+function hyprlandEnv(): NodeJS.ProcessEnv | undefined {
+  if (process.env.HYPRLAND_INSTANCE_SIGNATURE) return process.env
+  const runtime = process.env.XDG_RUNTIME_DIR
+  if (!runtime) return
+  const hyprDir = join(runtime, 'hypr')
+  if (!existsSync(hyprDir)) return
+  try {
+    const sigs = readdirSync(hyprDir).filter(name => existsSync(join(hyprDir, name, '.socket.sock')))
+    if (sigs.length !== 1) return
+    return { ...process.env, HYPRLAND_INSTANCE_SIGNATURE: sigs[0] }
+  } catch {
+    return
+  }
+}
+
+export function focusWindow(service: Window): 'focused' | 'missing' | 'unknown' {
+  const env = hyprlandEnv()
+  if (!env) return 'unknown'
+  const pids = servicePids(service)
+  if (!pids.size) return 'unknown'
+  const listed = spawnSync('hyprctl', ['clients', '-j'], { env, encoding: 'utf8', timeout: 2000 })
+  if (listed.status !== 0) return 'unknown'
+  let clients: { address?: string, pid?: number }[]
+  try {
+    const parsed = JSON.parse(listed.stdout)
+    if (!Array.isArray(parsed)) return 'unknown'
+    clients = parsed
+  } catch {
+    return 'unknown'
+  }
+  const match = clients.find(
+    client => typeof client.pid === 'number' && pids.has(client.pid) && typeof client.address === 'string' && /^0x[0-9a-fA-F]+$/.test(client.address)
+  )
+  if (!match) return 'missing'
+  const ok = (args: string[]) => {
+    const result = spawnSync('hyprctl', args, { env, encoding: 'utf8', timeout: 2000 })
+    return result.status === 0 && result.stdout.trim() === 'ok'
+  }
+  if (ok(['dispatch', `hl.dsp.focus({ window = "address:${match.address}" })`])) return 'focused'
+  if (ok(['dispatch', 'focuswindow', 'address:' + match.address])) return 'focused'
+  return 'unknown'
 }
 
 export function hasAnyUnit() {
