@@ -50,8 +50,10 @@ test('prints usage on stdout for both help flags outside a project', t => {
       assert(help.includes(`--${role} runner:task`))
     }
     assert.match(help, /open <id>/)
+    assert.match(help, /rex \[attach\] <id>/)
     assert.match(help, /list \| ps\b/)
     assert.match(help, /logs \[-f\|--rex\] <id>/)
+    assert.match(help, /-C, --cwd <dir>/)
     assert.match(help, /--yes\b/)
     assert.match(help, /--url-timeout <seconds>/)
     assert.match(help, /--target <name>/)
@@ -947,22 +949,11 @@ test('open and browser attach reopen a closed browser from any directory and rec
   assert.match(bootstrapFallback.stdout, /Started .*stack-/)
 })
 
-test('logs --rex manages per-instance windows in shared stack-apps session with 3 panes', t => {
-  const p1 = project(t)
-  const p2 = project(t)
-  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
-  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
-
-  for (const p of [p1, p2]) {
-    copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
-    p.write('Makefile', '.PHONY: serve login smoke\nserve login smoke:\n\t@node app.cjs $@\n')
-    p.ok('browser', 'up', p.id, '--yes')
-  }
-
-  const callsFile = join(elsewhere, 'rex-calls.jsonl')
-  const stateFile = join(elsewhere, 'rex-state.json')
+function fakeRex(dir) {
+  const callsFile = join(dir, 'rex-calls.jsonl')
+  const stateFile = join(dir, 'rex-state.json')
   writeFileSync(stateFile, JSON.stringify({ seq: 0, sessions: [] }))
-  writeFileSync(join(elsewhere, 'rex'), `#!/usr/bin/env node
+  writeFileSync(join(dir, 'rex'), `#!/usr/bin/env node
 const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
 const args = process.argv.slice(2)
 appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({
@@ -1014,6 +1005,22 @@ if (args[0] === 'ls') {
   save()
 }
 `, { mode: 0o700 })
+  return { callsFile, stateFile }
+}
+
+test('logs --rex manages per-instance windows in shared stack-apps session with 3 panes', t => {
+  const p1 = project(t)
+  const p2 = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+
+  for (const p of [p1, p2]) {
+    copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+    p.write('Makefile', '.PHONY: serve login smoke\nserve login smoke:\n\t@node app.cjs $@\n')
+    p.ok('browser', 'up', p.id, '--yes')
+  }
+
+  const { callsFile, stateFile } = fakeRex(elsewhere)
 
   const rexEnv = {
     ...p1.env,
@@ -1522,4 +1529,249 @@ PATH=\${PATH#*:} exec systemctl "$@"
     rmSync(p.dir, { recursive: true, force: true })
   }
   assert(!p.active('server'))
+})
+
+test('watchPages closes a persistent Playwright context when the last page closes', async () => {
+  const { chromium } = require('playwright-core')
+  const { watchPages } = require('../dist/window')
+  const profile = mkdtempSync(join(__dirname, 'pw-profile-'))
+  try {
+    const context = await chromium.launchPersistentContext(profile, { headless: true })
+    const closed = new Promise(resolve => context.once('close', () => resolve(true)))
+    watchPages(context, 50)
+    const page = context.pages()[0] || await context.newPage()
+    await page.close()
+    const result = await Promise.race([
+      closed,
+      new Promise(resolve => setTimeout(() => resolve(false), 3000))
+    ])
+    if (!result) await context.close()
+    assert.equal(result, true, 'expected persistent context to close after its last page closed')
+  } finally {
+    rmSync(profile, { recursive: true, force: true })
+  }
+})
+
+test('focusWindow focuses a matching Hyprland window, reports missing when absent, and unitHasEnv detects STACK_HEADLESS', t => {
+  const { focusWindow, unitHasEnv } = require('../dist/services')
+  const p = project(t)
+  const bin = mkdtempSync(join(__dirname, 'hypr-bin-'))
+  const logFile = join(bin, 'hypr-calls.log')
+  const modeFile = join(bin, 'mode')
+  t.after(() => rmSync(bin, { recursive: true, force: true }))
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve login smoke:\n\tnode app.cjs $@\n')
+  p.ok('browser', 'up', p.id, '--yes')
+
+  const mainPid = Number(execFileSync('systemctl', ['--user', 'show', '-p', 'MainPID', '--value', `stack-${p.id}-browser.service`], { encoding: 'utf8' }).trim())
+  assert(mainPid > 0)
+
+  writeFileSync(join(bin, 'hyprctl'), `#!/usr/bin/env node
+const { appendFileSync, readFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n')
+const mode = readFileSync(${JSON.stringify(modeFile)}, 'utf8').trim()
+if (args[0] === 'clients') {
+  if (mode === 'missing') console.log('[]')
+  else console.log(JSON.stringify([{ address: '0xdeadbeef', pid: ${mainPid} }]))
+} else if (args[0] === 'dispatch') {
+  if (mode === 'present') console.log('ok')
+  else if (mode === 'legacy') console.log(args[1] === 'focuswindow' ? 'ok' : 'Invalid dispatcher')
+  else if (mode === 'gone') console.log('warning: window not found')
+}
+`)
+  chmodSync(join(bin, 'hyprctl'), 0o700)
+
+  const savedPath = process.env.PATH
+  const savedSig = process.env.HYPRLAND_INSTANCE_SIGNATURE
+  const savedId = process.env.STACK_ID
+  process.env.PATH = bin + ':' + savedPath
+  process.env.HYPRLAND_INSTANCE_SIGNATURE = 'test-sig'
+  process.env.STACK_ID = p.id
+  try {
+    assert.equal(unitHasEnv('browser', 'STACK_HEADLESS=1'), true)
+    writeFileSync(modeFile, 'present')
+    assert.equal(focusWindow('browser'), 'focused')
+    const calls = readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert(calls.some(args => args[0] === 'dispatch' && args[1].includes('hl.dsp.focus') && args[1].includes('address:0xdeadbeef')))
+
+    writeFileSync(modeFile, 'legacy')
+    assert.equal(focusWindow('browser'), 'focused')
+    const legacyCalls = readFileSync(logFile, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert(legacyCalls.some(args => args[0] === 'dispatch' && args[1] === 'focuswindow' && args[2] === 'address:0xdeadbeef'))
+
+    writeFileSync(modeFile, 'gone')
+    assert.equal(focusWindow('browser'), 'unknown')
+
+    writeFileSync(modeFile, 'missing')
+    assert.equal(focusWindow('browser'), 'missing')
+  } finally {
+    process.env.PATH = savedPath
+    if (savedSig === undefined) delete process.env.HYPRLAND_INSTANCE_SIGNATURE
+    else process.env.HYPRLAND_INSTANCE_SIGNATURE = savedSig
+    if (savedId === undefined) delete process.env.STACK_ID
+    else process.env.STACK_ID = savedId
+  }
+})
+
+test('rex attach, rex and attach rex open or focus the Rex panel from any directory', t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve login smoke:\n\tnode app.cjs $@\n')
+  p.ok('browser', 'up', p.id, '--yes')
+
+  const { callsFile, stateFile } = fakeRex(elsewhere)
+  const rexEnv = { ...p.env, PATH: elsewhere + ':' + p.env.PATH }
+  const runRexCmd = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env: rexEnv, encoding: 'utf8'
+  })
+
+  const created = runRexCmd('rex', 'attach', p.id, '--log-format', 'json', '-n', '20')
+  assert.equal(created.status, 0, created.stderr)
+  assert.match(created.stdout, /rex session ready: stack-apps/)
+
+  const focusedViaAttach = runRexCmd('attach', 'rex', p.id)
+  assert.equal(focusedViaAttach.status, 0, focusedViaAttach.stderr)
+  assert.match(focusedViaAttach.stdout, /rex window already open: stack-apps/)
+
+  const focusedViaShort = runRexCmd('rex', p.id)
+  assert.equal(focusedViaShort.status, 0, focusedViaShort.stderr)
+  assert.match(focusedViaShort.stdout, /rex window already open: stack-apps/)
+
+  const browserAttachAlias = runRexCmd('attach', 'browser', p.id)
+  assert.equal(browserAttachAlias.status, 0, browserAttachAlias.stderr)
+  assert.match(browserAttachAlias.stdout, new RegExp(`browser already running ${p.id}`))
+
+  const calls = readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line).args)
+  const splitCalls = calls.filter(args => args[0] === 'split')
+  assert.equal(splitCalls.length, 2)
+  assert(splitCalls.every(args => args.includes('--log-format') && args.includes('json') && args.includes('-n') && args.includes('20')))
+  assert.equal(calls.filter(args => args[0] === 'window' && args[1] === 'focus').length, 2)
+})
+
+test('smoke runs from any directory, up reports conflicting checkout, -C/--cwd targets checkout, and down warns when checkout is gone', t => {
+  const a = project(t)
+  const b = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  const file = join(elsewhere, 'not-a-dir')
+  writeFileSync(file, 'hello')
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+  const runIn = (dir, env, ...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: dir, env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), a.cwd + '/app.cjs')
+  a.write('Makefile', '.PHONY: serve login smoke down fail\nserve login smoke down:\n\tnode app.cjs $@\nfail:\n\tfalse\n')
+  b.write('Makefile', 'serve login smoke:\n\ttouch called\n')
+
+  const tasksShort = runIn(elsewhere, a.env, '-C', a.cwd, 'tasks')
+  assert.equal(tasksShort.status, 0, tasksShort.stderr)
+  assert.match(tasksShort.stdout, /serve -> make:serve/)
+  const tasksLong = runIn(elsewhere, a.env, 'tasks', '--cwd', a.cwd)
+  assert.equal(tasksLong.status, 0, tasksLong.stderr)
+  assert.match(tasksLong.stdout, /serve -> make:serve/)
+
+  const started = runIn(elsewhere, a.env, '-C', a.cwd, 'browser', 'up', a.id, '--yes', '--down', 'make:down')
+  assert.equal(started.status, 0, started.stderr)
+  assert.match(started.stdout, /browser ready/)
+
+  const smoked = runIn(elsewhere, a.env, 'smoke', a.id)
+  assert.equal(smoked.status, 0, smoked.stderr)
+  assert.match(smoked.stdout, /smoke passed/)
+  const smokeFail = runIn(elsewhere, a.env, 'smoke', a.id, '--smoke', 'make:fail')
+  assert.equal(smokeFail.status, 1)
+  assert.match(smokeFail.stderr, /smoke \(make:fail\) failed/)
+
+  const conflict = runIn(b.cwd, a.env, 'browser', 'up', a.id, '--yes')
+  assert.equal(conflict.status, 1)
+  assert(conflict.stderr.includes(a.cwd))
+  assert(conflict.stderr.includes(`stack browser attach ${a.id}`))
+  assert(conflict.stderr.includes(`stack down ${a.id}`))
+  assert(a.active('server'))
+  assert(!existsSync(b.cwd + '/called'))
+
+  for (const args of [
+    ['-C', a.cwd, 'browser', 'attach', a.id],
+    ['--cwd', a.cwd, 'open', a.id],
+    ['-C', a.cwd, 'rex', 'attach', a.id],
+    ['--cwd', a.cwd, 'smoke', a.id],
+    ['-C', a.cwd, 'down', a.id],
+    ['-C', a.cwd, 'logs', a.id],
+    ['-C', a.cwd, 'list']
+  ]) {
+    const rejected = runIn(elsewhere, a.env, ...args)
+    assert.equal(rejected.status, 1)
+    assert.match(rejected.stderr, /--cwd is only supported for up and tasks/)
+  }
+
+  assert.match(runIn(elsewhere, a.env, '-C', join(elsewhere, 'missing'), 'tasks').stderr, /Project directory not found/)
+  assert.match(runIn(elsewhere, a.env, '-C', file, 'tasks').stderr, /Project path is not a directory/)
+  assert.match(runIn(elsewhere, a.env, '-C', '', 'tasks').stderr, /Expected a directory path for --cwd/)
+
+  rmSync(a.cwd, { recursive: true, force: true })
+  for (const args of [['browser', 'attach', a.id], ['smoke', a.id]]) {
+    const gone = runIn(elsewhere, a.env, ...args)
+    assert.equal(gone.status, 1)
+    assert(gone.stderr.includes(`Project directory not found: ${a.cwd}`))
+    assert(gone.stderr.includes(`stack down ${a.id}`))
+  }
+
+  const down = runIn(elsewhere, a.env, 'down', a.id)
+  assert.equal(down.status, 0, down.stderr)
+  assert.match(down.stderr, /skipping down \(make:down\): project directory not found/)
+  assert(!a.active('server'))
+  assert(!existsSync(a.dir))
+})
+
+test('up reports owning checkout before headless or target checks, and down keeps state on EACCES', t => {
+  const a = project(t)
+  const b = project(t)
+  const parent = mkdtempSync(join(__dirname, 'locked-'))
+  const nested = join(parent, 'checkout')
+  t.after(() => {
+    chmodSync(parent, 0o700)
+    rmSync(parent, { recursive: true, force: true })
+  })
+  const runIn = (dir, env, ...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: dir, env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), a.cwd + '/app.cjs')
+  a.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\n')
+  b.write('Makefile', 'serve login smoke:\n\ttouch called\n')
+  a.ok('up', a.id, '--yes')
+
+  const browserConflict = runIn(b.cwd, a.env, 'browser', 'up', a.id, '--yes')
+  assert.equal(browserConflict.status, 1)
+  assert(browserConflict.stderr.includes(a.cwd))
+  assert(!browserConflict.stderr.includes('attach'))
+
+  const targetConflict = runIn(b.cwd, a.env, 'up', a.id, '--yes', '--target', 'win')
+  assert.equal(targetConflict.status, 1)
+  assert(targetConflict.stderr.includes(a.cwd))
+  assert(a.active('server'))
+  assert(!existsSync(b.cwd + '/called'))
+  a.ok('down', a.id)
+
+  const c = project(t)
+  execFileSync('mkdir', ['-p', nested])
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), nested + '/app.cjs')
+  writeFileSync(join(nested, 'Makefile'), 'serve:\n\tnode app.cjs serve\nsmoke down:\n\ttrue\n')
+  const started = runIn(nested, c.env, 'up', c.id, '--yes', '--down', 'make:down')
+  assert.equal(started.status, 0, started.stderr)
+  chmodSync(parent, 0o000)
+  try {
+    const blocked = runIn(b.cwd, c.env, 'down', c.id)
+    assert.equal(blocked.status, 1)
+    assert.match(blocked.stderr, /EACCES/)
+    assert(existsSync(c.dir + '/.stack'))
+  } finally {
+    chmodSync(parent, 0o700)
+  }
+  const retried = runIn(b.cwd, c.env, 'down', c.id)
+  assert.equal(retried.status, 0, retried.stderr)
+  assert(!existsSync(c.dir))
 })

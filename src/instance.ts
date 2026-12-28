@@ -3,10 +3,10 @@ import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import {
   closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync,
-  realpathSync, renameSync, rmSync, writeFileSync
+  realpathSync, renameSync, rmSync, statSync, writeFileSync
 } from 'node:fs'
 import { connect, createServer } from 'node:net'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -17,8 +17,8 @@ import {
 } from './logfmt'
 import { runCommandsPanel } from './panel'
 import {
-  active, checkSecrets, checkUnused, hasAnyUnit, listUnits, probe, removeDockerResources, serviceOrder, start,
-  stopService, stopServices, streamCommand, streamJournal, waitFor, type Service, type Window
+  active, checkSecrets, checkUnused, focusWindow, hasAnyUnit, listUnits, probe, removeDockerResources, serviceOrder, start,
+  stopService, stopServices, streamCommand, streamJournal, unitHasEnv, waitFor, type Service, type Window
 } from './services'
 import { checkForwardings, checkTarget, configCommand, targetEnv, tunnelCommand, tunnelSpec, type Target } from './targets'
 import {
@@ -77,7 +77,9 @@ function load(t: Instance) {
   } catch {
     throw new Error('Invalid instance marker')
   }
-  if (info.id !== t.id || info.dir !== t.dir || !isAbsolute(info.root) || !info.tasks) throw new Error('Wrong instance marker')
+  if (info.id !== t.id || info.dir !== t.dir || typeof info.root !== 'string' || !isAbsolute(info.root) || !info.tasks) {
+    throw new Error('Wrong instance marker')
+  }
   if (!info.optionalMapped) for (const role of optionalRoles) delete info.tasks[role]
   process.env.TMPDIR = t.dir
   return info
@@ -184,6 +186,7 @@ function writeCommandsLog(t: Instance, hasCli: boolean, liveUrl: string | null) 
     `open: stack open ${t.id}`,
     `attach: stack browser attach ${t.id}`,
     ...(hasCli ? [`cli: stack terminal attach ${t.id}`] : []),
+    `rex: stack rex attach ${t.id}`,
     `smoke: stack smoke ${t.id}`,
     `stop: stack down ${t.id}`
   ]
@@ -340,6 +343,32 @@ export async function down(t: Instance, keepLog?: string) {
   if (failure) throw failure
 }
 
+function isDirectory(path: string) {
+  try {
+    return statSync(path).isDirectory()
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') return false
+    throw error
+  }
+}
+
+export function enterDirectory(dir: string, id?: string) {
+  if (!dir) throw new Error('Expected a directory path for --cwd')
+  const target = resolve(dir)
+  const hint = id ? ` (run "stack down ${id}" to clean up)` : ''
+  let stat
+  try {
+    stat = statSync(target)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new Error(`Project directory not found: ${target}${hint}`)
+    throw error
+  }
+  if (!stat.isDirectory()) throw new Error(`Project path is not a directory: ${target}${hint}`)
+  process.chdir(target)
+}
+
 function asError(error: unknown) {
   return error instanceof Error ? error : new Error(String(error))
 }
@@ -347,7 +376,7 @@ function asError(error: unknown) {
 async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number, keepLog?: string) {
   let failure: Error | undefined
   const keep = [keepLog]
-  const rootExists = existsSync(info.root)
+  const rootExists = isDirectory(info.root)
   const attempt = async (log: string, action: () => unknown) => {
     const retry = existsSync(join(t.dir, log))
     try {
@@ -360,17 +389,25 @@ async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number
     }
   }
   const { target } = info
-  if (rootExists && info.tasks.down) {
-    await attempt('down.log', () => {
-      process.chdir(info.root)
-      return runTask('down', info.tasks.down!)
-    })
+  if (info.tasks.down) {
+    if (rootExists) {
+      await attempt('down.log', () => {
+        process.chdir(info.root)
+        return runTask('down', info.tasks.down!)
+      })
+    } else {
+      console.error(`stack: skipping down (${info.tasks.down}): project directory not found: ${info.root}`)
+    }
   }
-  if (rootExists && target?.down) {
-    await attempt('target-down.log', () => {
-      process.chdir(info.root)
-      return runTask('target-down', target.down!, targetEnv(target, info.targetUrl))
-    })
+  if (target?.down) {
+    if (rootExists) {
+      await attempt('target-down.log', () => {
+        process.chdir(info.root)
+        return runTask('target-down', target.down!, targetEnv(target, info.targetUrl))
+      })
+    } else {
+      console.error(`stack: skipping target-down (${target.down}): project directory not found: ${info.root}`)
+    }
   }
   if (load(t).root !== info.root || lstatSync(t.marker).ino !== inode) throw new Error('Instance changed')
   rmSync(browserTmp(), { recursive: true, force: true })
@@ -395,7 +432,8 @@ function checkTunnel(t: Instance, info: Marker) {
 
 export async function smoke(t: Instance, flags: Flags) {
   const current = existsSync(t.dir) ? load(t) : undefined
-  if (current?.root !== process.cwd() || !ready(t)) throw new Error('Instance not ready')
+  if (!current || !ready(t)) throw new Error('Instance not ready')
+  enterDirectory(current.root, t.id)
   const { tasks } = discover({ ...current.tasks, ...flags }, current.mode === 'headless')
   const browser = current.mode !== 'headless' || existsSync(join(t.dir, 'browser.json'))
   const state = browser ? read().state : undefined
@@ -409,15 +447,33 @@ export async function smoke(t: Instance, flags: Flags) {
   console.log('smoke passed')
 }
 
+function isBrowserHeadless(dir: string) {
+  const file = join(dir, 'visible')
+  try {
+    if (existsSync(file) && readFileSync(file, 'utf8').trim() === 'headless') return true
+  } catch {}
+  return unitHasEnv('browser', 'STACK_HEADLESS=1')
+}
+
 async function open(t: Instance, window: Window) {
   const file = window === 'browser' ? t.dir + '/visible' : t.home + '/cli.ready'
   let running = active(window)
+  let focused = false
   if (running && window === 'browser' && process.env.STACK_HEADLESS !== '1') {
-    const mode = existsSync(file) ? readFileSync(file, 'utf8').trim() : ''
-    if (mode === 'headless') {
+    if (isBrowserHeadless(t.dir)) {
       stopService('browser')
       running = false
+    } else {
+      const state = focusWindow('browser')
+      if (state === 'missing') {
+        stopService('browser')
+        running = false
+      } else if (state === 'focused') {
+        focused = true
+      }
     }
+  } else if (running && window === 'terminal' && process.env.STACK_HEADLESS !== '1') {
+    if (focusWindow('terminal') === 'focused') focused = true
   }
   const started = performance.now()
   if (!running) {
@@ -426,11 +482,11 @@ async function open(t: Instance, window: Window) {
     start(window, [process.execPath, require.resolve('./window'), window])
   }
   await waitFor(file, window, window + ' did not become ready')
-  logBootstrap(t, 'INFO', 'stack::window', running ? 'window attached' : 'window ready', {
+  logBootstrap(t, 'INFO', 'stack::window', running ? (focused ? 'window focused' : 'window attached') : 'window ready', {
     'stack.window': window,
     ...(running ? {} : { duration_ms: roundMs(performance.now() - started) })
   })
-  console.log(window + (running ? ' already running ' : ' ready ') + t.id)
+  console.log(window + (running ? (focused ? ' focused ' : ' already running ') : ' ready ') + t.id)
 }
 
 const tunnelEnv = ['SSH_AUTH_SOCK']
@@ -551,6 +607,20 @@ export async function launch(
 ) {
   const current = existsSync(t.dir) ? load(t) : undefined
   const running = current && ready(t)
+  if (!attach && current && current.root !== process.cwd()) {
+    let rootOk = false
+    try {
+      rootOk = isDirectory(current.root)
+    } catch {}
+    const canAttach = running && rootOk && (
+      (window === 'browser' && (current.mode !== 'headless' || existsSync(join(t.dir, 'browser.json')))) ||
+      (window === 'terminal' && Boolean(current.tasks.cli))
+    )
+    const action = canAttach
+      ? `Use "stack ${window} attach ${t.id}", "stack down ${t.id}", or choose another ID`
+      : `Run "stack down ${t.id}" or choose another ID`
+    throw new Error(`Instance ${t.id} belongs to ${current.root}. ${action}`)
+  }
   if (running && flags.target !== undefined && flags.target !== current.target?.name) {
     throw new Error(`Run stack down ${t.id} before changing the target`)
   }
@@ -561,9 +631,15 @@ export async function launch(
   if (attach) {
     if (running) {
       checkTunnel(t, current)
-      if (window === 'terminal' && !current.tasks.cli) throw new Error(basename(current.root) + ' has no CLI')
-      if (existsSync(current.root)) process.chdir(current.root)
-      else if (window === 'terminal') throw new Error('Project directory not found: ' + current.root)
+      enterDirectory(current.root, t.id)
+      if (window === 'terminal' && !current.tasks.cli) {
+        let hasCliTask = false
+        try {
+          hasCliTask = discover(current.tasks, current.mode === 'headless').hasCliTask
+        } catch {}
+        const hint = hasCliTask ? ' (map one with --cli runner:task at setup)' : ''
+        throw new Error(basename(current.root) + ' has no CLI' + hint)
+      }
       return open(t, window!)
     }
     if (window === 'terminal') {
@@ -582,7 +658,6 @@ export async function launch(
     }
     throw new Error(`Instance not ready. Run stack ${window} up ${t.id}`)
   }
-  if (current && current.root !== process.cwd()) throw new Error('Wrong project directory')
   const project = discover(running ? { ...current.tasks, ...flags, target: undefined } : flags,
     running ? current.mode === 'headless' : !window)
   if (window === 'terminal' && !(running ? current.tasks.cli : project.tasks.cli)) {
@@ -921,7 +996,7 @@ async function openRexLogs(t: Instance, info: ReturnType<typeof load> | undefine
     const cli = [process.execPath, require.resolve('./cli')]
     const lineArgs = lines !== undefined ? ['-n', String(lines)] : []
     const formatArgs = ['--log-format', format]
-    const envKeys = ['XDG_RUNTIME_DIR', 'WAYLAND_DISPLAY', 'DISPLAY', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP']
+    const envKeys = ['XDG_RUNTIME_DIR', 'WAYLAND_DISPLAY', 'DISPLAY', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', 'HYPRLAND_INSTANCE_SIGNATURE']
     const envArgs = envKeys.filter(key => process.env[key]).flatMap(key => ['--env', key])
     const commandsCmd = [...cli, 'logs', '--commands', '-f', t.id]
     const bootstrapCmd = [...cli, 'logs', '--bootstrap', '-f', ...formatArgs, ...lineArgs, t.id]
@@ -1006,11 +1081,9 @@ export async function logs(t: Instance, options: LogOptions) {
       return runCommandsPanel(async () => {
         const current = (await listInstances()).find(item => item.id === t.id)
         const meta = existsSync(t.dir) ? tryLoad(t.id, t.dir) : undefined
-        const visibleFile = join(t.dir, 'visible')
         let browserHeadless = false
         try {
-          browserHeadless = current?.units.browser === 'active' &&
-            readFileSync(visibleFile, 'utf8').trim() === 'headless'
+          browserHeadless = current?.units.browser === 'active' && isBrowserHeadless(t.dir)
         } catch {}
         return {
           id: t.id,

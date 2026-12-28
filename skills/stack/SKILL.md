@@ -7,12 +7,14 @@ description: Use when the user says "start a stack" or "create and start a stack
 
 ## Start or reuse an instance
 
-1. Run `stack tasks` from the checkout root. Compare the discovered tasks
-   and role mappings with `.stack.toml` and read the task definitions.
-   If a role is missing or ambiguous, choose a listed task with
-   `--<role> runner:task` or fix the mapping in `.stack.toml`.
+1. Run `stack tasks` from the checkout root (or pass `-C <dir>` / `--cwd <dir>`).
+   Compare the discovered tasks and role mappings with `.stack.toml` and
+   read the task definitions. If a role is missing or ambiguous, choose a
+   listed task with `--<role> runner:task` or fix the mapping in `.stack.toml`.
 2. Choose an ID such as `review-42` matching `^[a-z0-9][a-z0-9-]{0,49}$`.
-   Keep the same checkout and ID for `tasks`, `up` and `smoke`.
+   `up` binds the ID to the checkout directory (or `-C <dir>`); existing-instance
+   commands (`open`, `attach`, `rex`, `smoke`, `logs`, `down`) work from any
+   directory using that ID.
 3. Check that `serve` starts a disposable server. An explicit mapping skips
    confirmation. If Stack found `serve` by name, use `--yes` only after
    this check.
@@ -30,16 +32,21 @@ description: Use when the user says "start a stack" or "create and start a stack
 6. To reopen or focus a window on a ready instance from any directory (for
    example if the user closed the browser or if it was started with
    `STACK_HEADLESS=1`), run:
-   - `stack open <id>` or `stack browser attach <id>` to open a visible
-     signed-in browser (automatically replaces a headless browser unit)
-   - `stack terminal attach <id>` to reopen the project CLI terminal
-   - If the server is no longer running, rerun `stack browser up <id>` from the checkout.
-7. Run `stack smoke <id>` from the checkout to check the app and saved
+   - `stack open <id>` or `stack browser attach <id>` to focus or reopen a
+     visible signed-in browser (automatically replaces a headless or
+     windowless browser unit)
+   - `stack terminal attach <id>` to reopen or focus the project CLI terminal
+   - `stack rex attach <id>` (or `stack attach rex <id>` / `stack rex <id>`)
+     to open or focus the three-pane Rex commands and logs panel
+   - If the server is no longer running, rerun `stack browser up <id>` from the checkout (or with `-C <dir>`).
+7. Run `stack smoke <id>` from any directory to check the app and saved
    session. `stack list`, `stack open <id>`, `stack browser attach <id>`,
-   `stack terminal attach <id>`, `stack logs [-f|--rex] <id>` and
-   `stack down <id>` all work from any directory. When handing off a live
-   instance to the user, share the URL, how to inspect logs and the command
-   to reopen the browser (`stack open <id>` or `stack browser attach <id>`).
+   `stack terminal attach <id>`, `stack rex attach <id>`,
+   `stack logs [-f|--rex] <id>`, `stack smoke <id>` and `stack down <id>` all
+   work from any directory. When handing off a live instance to the user,
+   share the URL, how to inspect logs or attach Rex (`stack rex attach <id>`)
+   and the command to reopen the browser (`stack open <id>` or
+   `stack browser attach <id>`).
 8. When finished, run `stack down <id>` from any directory to stop the
    server, close the instance's window in `stack-apps` (ending `stack-apps`
    when its last window closes) and erase the instance. Closing a window
@@ -97,7 +104,8 @@ chat or command output. Filter locally and report only redacted findings.
   instance labeled `<id>`, split into an interactive `commands` deck on
   top-left with `o` open browser / `t` terminal / `s` smoke / `d` stop,
   `bootstrap` on bottom-left, and `app` logs on the right), run
-  `stack logs --rex <id>` (add `-n <count>` or `--log-format json` if
+  `stack rex attach <id>` (or `stack attach rex <id>`, `stack rex <id>`, or
+  `stack logs --rex <id>`; add `-n <count>` or `--log-format json` if
   desired). Users can also opt in on `up` with `--rex`, `STACK_REX=1`, or
   `rex = true` in `~/.config/stack/config.toml` (or `$STACK_CONFIG`; off by
   default, skipped under `STACK_HEADLESS=1`, and overridable with `--no-rex`).
