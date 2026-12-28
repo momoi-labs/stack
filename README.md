@@ -17,6 +17,7 @@ npx playwright-core@1.66.0 install chromium
 Stack needs Linux, Node.js 22.16 or later, a systemd user session and the
 runners your project uses. Chromium uses `PLAYWRIGHT_BROWSERS_PATH`, which
 defaults to `~/.cache/ms-playwright`. Terminal sessions need Ghostty and Bash.
+Rex log windows (`--rex`) require a local `rex` CLI and server (optional).
 
 ## Agent skill
 
@@ -29,14 +30,21 @@ npx skills add momoi-labs/stack
 
 ## Run a project
 
-Review the project's tasks before you run them. Use the same checkout and
-ID for each command. IDs start with a lowercase letter or digit and can
-contain lowercase letters, digits and hyphens, up to 50 characters.
+Review the project's tasks before you run them. Run `tasks`, `up` and
+`smoke` from the project checkout, using the same checkout and ID for each
+command. `list` (`ps`), `open`, `browser attach`, `terminal attach`, `logs`
+and `down` work from any directory. IDs start with a lowercase letter or
+digit and can contain lowercase letters, digits and hyphens, up to 50
+characters.
 
 ```sh
 stack tasks
 stack browser up demo
+stack open demo
 stack terminal attach demo
+stack list
+stack logs -f demo
+stack logs --rex demo
 stack smoke demo
 stack down demo
 ```
@@ -44,17 +52,64 @@ stack down demo
 - `browser up` and `terminal up` start the instance or reuse a ready one.
   Each opens only the requested window. Closing a window leaves the server
   running. Set `STACK_HEADLESS=1` to run the browser without a visible window.
-- `browser attach` and `terminal attach` open or reuse a window on a ready
-  instance. Both terminal commands require a `cli` mapping at setup.
+  Pass `--rex` (or set `STACK_REX=1` or `rex = true` in
+  `~/.config/stack/config.toml`) to also open the local `stack-apps` Rex
+  window during setup; pass `--no-rex` to skip it for a single run.
+- `open <id>` and `browser attach <id>` reopen or focus the signed-in browser
+  window on a ready instance from any directory. If the browser was started
+  with `STACK_HEADLESS=1`, running `open` or `browser attach` without
+  `STACK_HEADLESS=1` restarts it visibly. `terminal attach <id>` opens
+  or reuses the CLI terminal from any directory when `cli` was mapped at setup.
+- `list` (alias `ps`) lists stack instances from any directory with ID,
+  status (`running`, `starting`, `failed`, `stopped`), active or failed units,
+  live URL and project checkout path. Pass `--json` for machine-readable output.
+- `logs [-f|--rex] <id>` prints, follows, or opens logs for an instance from
+  any directory. Output follows the Momoi Labs structured log format
+  (`--log-format pretty` by default, or `--log-format json` /
+  `STACK_LOG_FORMAT=json` for flat NDJSON). By default it reads
+  `$STACK_DIR/server.log` (and any project `*.log` file in `$STACK_DIR`),
+  falling back to `journalctl --user -u stack-<id>-server.service`. Use
+  `-f`/`--follow` to follow new lines, `-n`/`--lines <count>` to limit
+  trailing lines, `--bootstrap` for setup/seed/ready lifecycle logs
+  (`$STACK_DIR/bootstrap.log`), `--commands` for the attach/open/stop command
+  reference (or interactive `o`/`t`/`s`/`d` control panel when combined
+  with `-f` in a TTY), `--rex` to open a window named `<id>` in the local
+  `stack-apps` Rex session split into interactive `commands` (top-left),
+  `bootstrap` (bottom-left) and `app` (right), `--browser` or `--terminal` for
+  window unit logs,
+  `--role <role>` for a task log (`build`, `login`, `cli`, `smoke`, `down`,
+  `serve`), or `--journal` to read the systemd unit journal directly.
 - `smoke` checks the saved session and runs the project's headless check.
   It scans the units' journal and process arguments for saved session secrets.
   It skips cookie and localStorage values shorter than 16 characters.
-- `down` stops the windows and server, removes labeled Docker resources,
-  runs the optional cleanup task and deletes the private directory.
-  It retries Docker cleanup for up to 10 seconds while labeled resources remain.
+- `down` works from any directory using the recorded instance metadata in
+  `$STACK_DIR/.stack`. It stops the windows and server, removes labeled Docker
+  resources, runs the optional cleanup task in the recorded checkout, deletes
+  the private directory, and finally closes the instance's window in the
+  `stack-apps` Rex session (ending `stack-apps` when its last window closes).
+  It retries Docker cleanup for up to 10 seconds while labeled resources
+  remain.
 
 Only one setup can run per ID. If setup stopped halfway or the server
 died, run `up` again to discard the old instance and start over.
+
+## User configuration
+
+Optional user preferences live in `$STACK_CONFIG` (if set to an absolute path),
+`$XDG_CONFIG_HOME/stack/config.toml`, or `~/.config/stack/config.toml`.
+Defaults are conservative: Rex integration is off unless you opt in.
+
+```toml
+rex = true
+log-format = "pretty"
+```
+
+- `rex`: open the local `stack-apps` Rex window automatically during `up`
+  (skipped when `STACK_HEADLESS=1` unless `--rex` or `STACK_REX=1` is set;
+  falls back cleanly if local Rex is unavailable). Precedence:
+  `--rex` / `--no-rex` > `STACK_REX` > `config.toml` > `false`.
+- `log-format`: default log format for `stack logs` (`"pretty"` or `"json"`).
+  Precedence: `--log-format` > `STACK_LOG_FORMAT` > `config.toml` > `"pretty"`.
 
 ## Choose tasks
 
@@ -114,11 +169,30 @@ code or signal, and log path. It saves stdout and stderr in
 After a failed setup, Stack stops the server and keeps the setup log
 until you run `stack down <id>` or start a new instance with the same ID.
 
-If the `down` task fails, Stack keeps only the logs and the `.stack`
-marker in `STACK_DIR`. It deletes `STACK_HOME`, `url` and `cli.env`, so the
-`down` task must not depend on them. Run `stack down <id>` to retry. If it
-keeps failing, fix the task and retry, or delete the directory shown in the
-error to free the ID.
+Stack captures stdout and stderr of the `server`, `browser` and `terminal`
+systemd units into mode 600 files at `$STACK_DIR/server.log`,
+`$STACK_DIR/browser.log` and `$STACK_DIR/terminal.log`, and records setup,
+startup/seed and lifecycle events in flat Momoi Labs NDJSON in mode 600
+`$STACK_DIR/bootstrap.log`, keeping output out of `journalctl` and deleting it
+on `stack down <id>`. Server output written before `$STACK_DIR/url` is
+published (such as migrations and seed steps) is automatically mirrored into
+`$STACK_DIR/bootstrap.log`. Projects whose `serve` task spawns detached
+processes or redirects its own server output should append to
+`$STACK_DIR/server.log` with mode 600 (and may also append structured NDJSON
+events to `$STACK_DIR/bootstrap.log`). `stack logs` recognizes flat Momoi Labs
+NDJSON (`timestamp`, `level`, `target`, `message`, `service.name`, OTel fields),
+rendering it in compact `pretty` mode by default or passing/wrapping it as
+NDJSON with `--log-format json`. For compatibility with existing projects,
+`stack logs <id>` also discovers other regular `*.log` files directly under
+`$STACK_DIR`, and falls back to `journalctl --user -u stack-<id>-server.service`
+when no server log file exists. Service and bootstrap logs can contain secrets,
+just like `<role>.log`.
+
+If the `down` task fails, Stack keeps only the logs, the `.stack` marker and
+`rex.json` (when present) in `STACK_DIR`. It deletes `STACK_HOME`, `url` and
+`cli.env`, so the `down` task must not depend on them. Run `stack down <id>`
+to retry. If it keeps failing, fix the task and retry, or delete the directory
+shown in the error to free the ID.
 
 1. `build` runs in the foreground before the server starts. Use it for
    work that might exceed the server deadline.

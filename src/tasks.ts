@@ -7,11 +7,12 @@ import {
 } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
+import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parse } from 'smol-toml'
 
 export const roles = ['serve', 'login', 'smoke', 'build', 'cli', 'down'] as const
-type Role = typeof roles[number]
+export type Role = typeof roles[number]
 export type Tasks = Partial<Record<Role, string>>
 export type Flags = Tasks & { 'url-timeout'?: string }
 export const optionalRoles = new Set<Role>(['build', 'cli', 'down'])
@@ -128,7 +129,7 @@ export class TaskFailure extends Error {
   }
 }
 
-export async function runTask(role: Role, task: string) {
+export async function runTask(role: Role, task: string, onLine?: (stream: 'stdout' | 'stderr', line: string) => void) {
   const [runner, ...args] = command(task)
   if (runner === 'mise') checkTrust()
   const dir = process.env.STACK_DIR!
@@ -137,13 +138,24 @@ export async function runTask(role: Role, task: string) {
   const tmp = log + '.' + randomUUID()
   const fd = openSync(tmp, 'wx', 0o600)
   const child = spawn(runner, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
-  const streams = [child.stdout, child.stderr]
+  const streams: [typeof child.stdout, 'stdout' | 'stderr'][] = [[child.stdout, 'stdout'], [child.stderr, 'stderr']]
+  const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
+  const pending: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' }
   let writeError: unknown
-  for (const stream of streams) {
+  for (const [stream, kind] of streams) {
     stream.on('data', chunk => {
       if (writeError) return
       try {
         writeFileSync(fd, chunk)
+        if (onLine) {
+          pending[kind] += decoders[kind].write(chunk)
+          let newline
+          while ((newline = pending[kind].indexOf('\n')) !== -1) {
+            const line = pending[kind].slice(0, newline).replace(/\r$/, '')
+            pending[kind] = pending[kind].slice(newline + 1)
+            if (line) onLine(kind, line)
+          }
+        }
       } catch (error) {
         writeError = error
       }
@@ -156,8 +168,15 @@ export async function runTask(role: Role, task: string) {
   process.once('SIGINT', stop)
   try {
     const [code, signal] = await once(child, 'exit')
-    const drained = streams.filter(stream => !stream.closed).map(stream => once(stream, 'close'))
+    const drained = streams.filter(([stream]) => !stream.closed).map(([stream]) => once(stream, 'close'))
     await Promise.race([Promise.all(drained), delay(500, undefined, { ref: false })])
+    if (onLine && !writeError) {
+      for (const kind of ['stdout', 'stderr'] as const) {
+        const line = (pending[kind] + decoders[kind].end()).replace(/\r$/, '')
+        pending[kind] = ''
+        if (line) onLine(kind, line)
+      }
+    }
     if (code !== 0) {
       if (writeError) throw writeError
       const file = lstatSync(tmp)
@@ -171,7 +190,7 @@ export async function runTask(role: Role, task: string) {
   } finally {
     process.off('SIGTERM', stop)
     process.off('SIGINT', stop)
-    for (const stream of streams) stream.destroy()
+    for (const [stream] of streams) stream.destroy()
     closeSync(fd)
     rmSync(tmp, { force: true })
   }

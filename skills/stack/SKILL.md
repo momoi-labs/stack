@@ -1,6 +1,6 @@
 ---
 name: stack
-description: Use when the user says "start a stack" or "create and start a stack for this project". Also use to check, debug, or tear down a stack with @momoi-labs/stack or to add .stack.toml and Project contract v1 tasks.
+description: Use when the user says "start a stack" or "create and start a stack for this project". Also use to list running stacks, inspect or follow logs, reopen a browser, check, debug, or tear down a stack with @momoi-labs/stack or to add .stack.toml and Project contract v1 tasks.
 ---
 
 # Run a project with Stack
@@ -12,30 +12,67 @@ description: Use when the user says "start a stack" or "create and start a stack
    If a role is missing or ambiguous, choose a listed task with
    `--<role> runner:task` or fix the mapping in `.stack.toml`.
 2. Choose an ID such as `review-42` matching `^[a-z0-9][a-z0-9-]{0,49}$`.
-   Keep the same checkout and ID for every command.
+   Keep the same checkout and ID for `tasks`, `up` and `smoke`.
 3. Check that `serve` starts a disposable server. An explicit mapping skips
    confirmation. If Stack found `serve` by name, use `--yes` only after
    this check.
 4. Run `stack browser up <id>` or `stack terminal up <id>`. For CI or agent
    runs without a visible window, use `STACK_HEADLESS=1 stack browser up <id>`.
    Both terminal commands require a `cli` mapping at setup.
-5. Read the live URL from `$XDG_RUNTIME_DIR/stack/<id>/url`. To open or
-   reuse a window on a ready instance, run `stack browser attach <id>` or
-   `stack terminal attach <id>`.
-6. Run `stack smoke <id>` to check the app and saved session. When finished,
-   run `stack down <id>` to stop the server and erase the instance. Closing
-   a window leaves the server running.
+5. Read the live URL from `stack list` (or `stack ps`, `--json`) or
+   `$XDG_RUNTIME_DIR/stack/<id>/url`.
+6. To reopen or focus a window on a ready instance from any directory (for
+   example if the user closed the browser or if it was started with
+   `STACK_HEADLESS=1`), run:
+   - `stack open <id>` or `stack browser attach <id>` to open a visible
+     signed-in browser (automatically replaces a headless browser unit)
+   - `stack terminal attach <id>` to reopen the project CLI terminal
+   - If the server is no longer running, rerun `stack browser up <id>` from the checkout.
+7. Run `stack smoke <id>` from the checkout to check the app and saved
+   session. `stack list`, `stack open <id>`, `stack browser attach <id>`,
+   `stack terminal attach <id>`, `stack logs [-f|--rex] <id>` and
+   `stack down <id>` all work from any directory. When handing off a live
+   instance to the user, share the URL, how to inspect logs and the command
+   to reopen the browser (`stack open <id>` or `stack browser attach <id>`).
+8. When finished, run `stack down <id>` from any directory to stop the
+   server, close the instance's window in `stack-apps` (ending `stack-apps`
+   when its last window closes) and erase the instance. Closing a window
+   leaves the server running.
 
-## Diagnose a failure
+## Inspect logs and diagnose failures
 
 Inspect failures before restarting or tearing down. Both can erase logs.
 Never print secrets from logs, the journal, `browser.json` or `cli.env` in
 chat or command output. Filter locally and report only redacted findings.
 
-- For a failed foreground task, inspect the mode 600 file at
-  `$XDG_RUNTIME_DIR/stack/<id>/<role>.log`.
-- For the server, inspect `journalctl --user -u stack-<id>-server`.
-  If the URL timed out, check that the server publishes it once ready.
+- For app/server logs, run `stack logs <id>` or `stack logs -f <id>` (add
+  `-n <count>` to limit lines, `--log-format pretty|json` or
+  `STACK_LOG_FORMAT=json` for flat NDJSON, or `--journal` to read systemd
+  journal lines directly). `pretty` is the default and formats Momoi Labs
+  structured JSON logs as compact single lines. Stack captures server
+  stdout/stderr in mode 600 `$XDG_RUNTIME_DIR/stack/<id>/server.log` (out of
+  `journalctl`) and also discovers project `*.log` files in `$STACK_DIR`.
+- For bootstrap and setup lifecycle logs (`build`, server start/seed output,
+  ready URL, `login`, `cli`, `smoke` and window events), run
+  `stack logs --bootstrap <id>` or `stack logs --bootstrap -f <id>`
+  (stored as flat NDJSON in mode 600 `$XDG_RUNTIME_DIR/stack/<id>/bootstrap.log`).
+- For a split view in the local `stack-apps` Rex session (one window per
+  instance labeled `<id>`, split into an interactive `commands` deck on
+  top-left with `o` open browser / `t` terminal / `s` smoke / `d` stop,
+  `bootstrap` on bottom-left, and `app` logs on the right), run
+  `stack logs --rex <id>` (add `-n <count>` or `--log-format json` if
+  desired). Users can also opt in on `up` with `--rex`, `STACK_REX=1`, or
+  `rex = true` in `~/.config/stack/config.toml` (or `$STACK_CONFIG`; off by
+  default, skipped under `STACK_HEADLESS=1`, and overridable with `--no-rex`).
+  Use `stack logs --commands <id>` for a non-interactive command reference.
+  `stack down <id>` closes that instance's window (and removes `stack-apps`
+  when the last window closes).
+- For window unit logs, run `stack logs --browser <id>` or
+  `stack logs --terminal <id>`.
+- For a failed foreground task, run `stack logs --role <role> <id>` or
+  inspect the mode 600 file at `$XDG_RUNTIME_DIR/stack/<id>/<role>.log`.
+- If the URL timed out, check that the server publishes `$STACK_DIR/url`
+  once ready.
 - If setup stopped halfway or the server died, rerun `up` with the same
   ID to discard the incomplete instance and start fresh.
 - If cleanup failed, fix the task and retry `stack down <id>`.
@@ -65,7 +102,13 @@ Keep secrets out of arguments, environment variables, output and logs.
    throughout login and smoke so cookies work. Switching from `localhost`
    to `127.0.0.1` changes the origin. Once the app accepts requests, write
    the HTTP or HTTPS URL to a temporary file in `STACK_DIR` and rename it
-   atomically to `$STACK_DIR/url`. Stop the instance on SIGTERM.
+   atomically to `$STACK_DIR/url`. Stop the instance on SIGTERM. Stack
+   captures `serve` stdout and stderr into mode 600 `$STACK_DIR/server.log`
+   (out of `journalctl`) and mirrors startup output written before
+   `$STACK_DIR/url` appears into `$STACK_DIR/bootstrap.log`. If `serve`
+   redirects its own logs, append to `$STACK_DIR/server.log` with mode 600.
+   Emitting flat Momoi Labs NDJSON (`timestamp`, `level`, `target`, `message`,
+   `service.name`) renders cleanly in both `pretty` and `json` modes.
 3. **login** loads the Node.js helper with
    `const { open, save, read } = require(process.env.STACK_LOGIN_HELPER)`.
    Read the URL from `$STACK_DIR/url`. Call

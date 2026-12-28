@@ -2,13 +2,79 @@
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
-import { down, instance, launch, smoke, withLock } from './instance'
-import { discover, optionalRoles, roles, type Flags } from './tasks'
+import { loadUserConfig, resolveRexOption } from './config'
+import { down, formatInstances, instance, launch, listInstances, logs, smoke, withLock, type LogOptions } from './instance'
+import { resolveLogFormat } from './logfmt'
+import { discover, optionalRoles, roles, type Flags, type Role } from './tasks'
 
-const usage = 'Usage: stack browser|terminal up|attach <id> | smoke|down <id> | tasks'
+const usage = 'Usage: stack browser|terminal up|attach <id> | open|smoke|down <id> | list|ps | logs [-f|--rex] <id> | tasks'
+
+function logOptions(values: {
+  follow?: boolean
+  lines?: string
+  'log-format'?: string
+  server?: boolean
+  browser?: boolean
+  terminal?: boolean
+  bootstrap?: boolean
+  commands?: boolean
+  rex?: boolean
+  role?: string
+  journal?: boolean
+}): LogOptions {
+  const selectors = [
+    values.server ? 'server' : undefined,
+    values.browser ? 'browser' : undefined,
+    values.terminal ? 'terminal' : undefined,
+    values.bootstrap ? 'bootstrap' : undefined,
+    values.commands ? 'commands' : undefined,
+    values.role !== undefined ? 'role' : undefined
+  ].filter(Boolean)
+  if (values.rex && (selectors.length > 0 || values.journal)) {
+    throw new Error('Cannot combine --rex with other log selectors')
+  }
+  if (selectors.length > 1) {
+    throw new Error('Choose only one of --server, --browser, --terminal, --bootstrap, --commands, or --role')
+  }
+
+  let role: Role | undefined
+  if (values.role !== undefined) {
+    if (!(roles as readonly string[]).includes(values.role)) {
+      throw new Error(`Invalid role: ${values.role}. Expected one of ${roles.join(', ')}`)
+    }
+    role = values.role as Role
+  }
+  if (values.journal && (values.bootstrap || values.commands || (role && role !== 'serve'))) {
+    throw new Error('Cannot combine --journal with --bootstrap, --commands, or --role')
+  }
+
+  let lines: number | undefined
+  if (values.lines !== undefined) {
+    if (!/^\d+$/.test(values.lines)) throw new Error('--lines must be a non-negative integer')
+    lines = Number(values.lines)
+  }
+  const config = loadUserConfig()
+  const format = resolveLogFormat(values['log-format'], config['log-format'])
+  const target = values.browser ? 'browser' : values.terminal ? 'terminal' : values.server ? 'server' : undefined
+  return {
+    follow: !!values.follow,
+    lines,
+    format,
+    target,
+    role,
+    bootstrap: !!values.bootstrap,
+    commands: !!values.commands,
+    rex: !!values.rex,
+    journal: !!values.journal
+  }
+}
 
 async function main() {
   process.umask(0o077)
+  process.stdout.on('error', (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE') return
+    throw error
+  })
   for (const key of ['DEBUG', 'PWDEBUG', 'NODE_DEBUG']) delete process.env[key]
   process.env.PLAYWRIGHT_BROWSERS_PATH ||= join(homedir(), '.cache/ms-playwright')
   const { values, positionals } = parseArgs({
@@ -17,27 +83,76 @@ async function main() {
       help: { type: 'boolean', short: 'h' },
       yes: { type: 'boolean' },
       'url-timeout': { type: 'string' },
+      json: { type: 'boolean' },
+      follow: { type: 'boolean', short: 'f' },
+      lines: { type: 'string', short: 'n' },
+      'log-format': { type: 'string' },
+      server: { type: 'boolean' },
+      browser: { type: 'boolean' },
+      terminal: { type: 'boolean' },
+      bootstrap: { type: 'boolean' },
+      commands: { type: 'boolean' },
+      rex: { type: 'boolean' },
+      'no-rex': { type: 'boolean' },
+      role: { type: 'string' },
+      journal: { type: 'boolean' },
       ...Object.fromEntries(roles.map(role => [role, { type: 'string' }]))
     }
   })
-  const { help, yes, ...flags }: { help?: boolean, yes?: boolean } & Flags = values
+  const {
+    help, yes, json, follow, lines, 'log-format': logFormat, server, browser, terminal, bootstrap, commands, rex,
+    'no-rex': noRex, role, journal, ...flags
+  }: {
+    help?: boolean
+    yes?: boolean
+    json?: boolean
+    follow?: boolean
+    lines?: string
+    'log-format'?: string
+    server?: boolean
+    browser?: boolean
+    terminal?: boolean
+    bootstrap?: boolean
+    commands?: boolean
+    rex?: boolean
+    'no-rex'?: boolean
+    role?: string
+    journal?: boolean
+  } & Flags = values
   if (help) return console.log(`Usage: stack <command> [options]
 
 Commands
-  browser up|attach <id>    Open a signed-in browser
-  terminal up|attach <id>   Open a terminal with the project CLI
+  browser up|attach <id>    Open or reopen a signed-in browser (attach works from any directory)
+  open <id>                 Reopen or focus the signed-in browser (works from any directory)
+  terminal up|attach <id>   Open or reopen a terminal with the project CLI (attach works from any directory)
   smoke <id>                Run the project's smoke test
-  down <id>                 Stop the instance and delete its state
+  down <id>                 Stop the instance and delete its state (works from any directory)
+  list | ps                 List stack instances (works from any directory)
+  logs [-f|--rex] <id>      Show, follow, or split logs in local Rex (works from any directory)
   tasks                     List project tasks and role mappings
 
 Options
   --yes                     Skip the serve confirmation
   --url-timeout <seconds>   Set how long to wait for the server URL
+  --json                    Output JSON (for list/ps)
+  -f, --follow              Follow log output (for logs)
+  -n, --lines <count>       Show the last <count> log lines (for logs)
+  --log-format <pretty|json> Log output format, default pretty or STACK_LOG_FORMAT (for logs)
+  --server                  Show app/server logs (default for logs)
+  --bootstrap               Show bootstrap/setup logs (for logs)
+  --commands                Show attach/open/stop commands for the instance (for logs)
+  --browser                 Show browser unit logs (for logs)
+  --terminal                Show terminal unit logs (for logs)
+  --role <role>             Show a task role log (for logs)
+  --journal                 Read systemd unit journal instead of log files (for logs)
+  --rex                     Open a local Rex window in stack-apps (for up or logs)
+  --no-rex                  Skip opening a Rex window during up (overrides STACK_REX / config.toml)
 
 Task mappings (override .stack.toml)
 ${roles.map(role => `  --${role} runner:task`).join('\n')}
 
-Set STACK_HEADLESS=1 to run the browser without a visible window.`)
+User config: ~/.config/stack/config.toml (rex = true, log-format = "pretty"|"json").
+Set STACK_HEADLESS=1 for headless browser, STACK_REX=1 to open Rex on up, STACK_LOG_FORMAT=pretty|json.`)
   const [action, arg, id] = positionals
   if (action === 'tasks' && positionals.length === 1) {
     const { tasks, list } = discover(flags)
@@ -46,13 +161,32 @@ Set STACK_HEADLESS=1 to run the browser without a visible window.`)
     for (const role of roles) if (tasks[role]) console.log(role + ' -> ' + tasks[role])
     return
   }
+  if ((action === 'list' || action === 'ps') && positionals.length === 1) {
+    const items = await listInstances()
+    console.log(json ? JSON.stringify(items, null, 2) : formatInstances(items))
+    return
+  }
+  if (action === 'logs' && positionals.length === 2) {
+    const t = instance(arg)
+    const opts = logOptions({
+      follow, lines, 'log-format': logFormat, server, browser, terminal, bootstrap, commands, rex, role, journal
+    })
+    return opts.rex ? withLock(t, () => logs(t, opts)) : logs(t, opts)
+  }
+  if (action === 'open' && positionals.length === 2) {
+    const t = instance(arg)
+    return withLock(t, () => launch(t, 'browser', true, flags, false))
+  }
   if ((action === 'down' || action === 'smoke') && positionals.length === 2) {
     const t = instance(arg)
     return withLock(t, () => action === 'down' ? down(t) : smoke(t, flags))
   }
   if ((action === 'browser' || action === 'terminal') && ['up', 'attach'].includes(arg) && positionals.length === 3) {
     const t = instance(id)
-    return withLock(t, () => launch(t, action, arg === 'attach', flags, !!yes))
+    const rexOpt = arg === 'up'
+      ? { ...resolveRexOption(rex, noRex), format: resolveLogFormat(logFormat, loadUserConfig()['log-format']) }
+      : undefined
+    return withLock(t, () => launch(t, action, arg === 'attach', flags, !!yes, rexOpt))
   }
   throw new Error(usage)
 }

@@ -1,13 +1,16 @@
-import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, realpathSync } from 'node:fs'
+import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { read } from './helper'
 
 export type Window = 'browser' | 'terminal'
-type Service = 'server' | Window
+export type Service = 'server' | Window
+export const serviceOrder: Service[] = ['server', 'browser', 'terminal']
 const services: Service[] = ['browser', 'terminal', 'server']
 
-function unit(service: Service) {
+export function unit(service: Service) {
   return `stack-${process.env.STACK_ID}-${service}.service`
 }
 
@@ -32,16 +35,112 @@ export function active(service: Service) {
   return status(service)?.ActiveState === 'active'
 }
 
+export function hasAnyUnit() {
+  return services.some(status)
+}
+
+export function listUnits(): Map<string, Partial<Record<Service, string>>> {
+  const output = run('systemctl', '--user', 'list-units', '--all', '--full', '--plain', '--no-legend', '--no-pager', 'stack-*.service')
+  const map = new Map<string, Partial<Record<Service, string>>>()
+  for (const line of output.split('\n')) {
+    const match = /^(stack-([a-z0-9][a-z0-9-]{0,49})-(server|browser|terminal)\.service)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line.trim())
+    if (!match) continue
+    const [, name, id, service, load, activeState, , description] = match
+    if (load === 'not-found' || activeState === 'inactive' || description.trim() !== 'stack ' + name) continue
+    const entry = map.get(id) ?? {}
+    entry[service as Service] = activeState
+    map.set(id, entry)
+  }
+  return map
+}
+
+function serviceLogPath(service: Service) {
+  const dir = process.env.STACK_DIR!
+  if (realpathSync(dir) !== dir || (lstatSync(dir).mode & 0o777) !== 0o700) throw new Error('Invalid instance directory')
+  const file = join(dir, service + '.log')
+  const fd = openSync(file, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600)
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile() || (stat.mode & 0o777) !== 0o600) throw new Error('Invalid service log')
+  } finally {
+    closeSync(fd)
+  }
+  return file
+}
+
 export function start(service: Service, command: string[]) {
   const name = unit(service)
+  const log = serviceLogPath(service)
   const keys = ['PATH', 'TMPDIR', 'PLAYWRIGHT_BROWSERS_PATH', 'STACK_ID', 'STACK_DIR', 'STACK_HOME',
     'STACK_LOGIN_HELPER', 'STACK_HEADLESS', 'MISE_CONFIG_DIR', 'MISE_STATE_DIR', 'MISE_DATA_DIR', 'MISE_CACHE_DIR',
     'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP']
   run('systemd-run', '--user', '--quiet', '--collect', '--service-type=exec', '--same-dir',
     '--unit=' + name, '--description=stack ' + name, '--expand-environment=no',
-    '--property=UMask=0077', '--property=StandardOutput=null', '--property=StandardError=null',
+    '--property=UMask=0077', '--property=StandardOutput=append:' + log, '--property=StandardError=append:' + log,
     '--property=UnsetEnvironment=DEBUG PWDEBUG NODE_DEBUG',
     ...keys.filter(key => process.env[key]).map(key => '--setenv=' + key), '--', ...command)
+}
+
+export async function streamCommand(
+  program: string,
+  args: string[],
+  cwd?: string,
+  transform?: (line: string) => string | undefined
+) {
+  const child = spawn(program, args, { cwd, stdio: transform ? ['ignore', 'pipe', 'inherit'] : 'inherit' })
+  let interrupted = false
+  let brokenPipe = false
+  const stop = (signal: NodeJS.Signals) => {
+    interrupted = true
+    if (child.exitCode === null && child.signalCode === null) child.kill(signal)
+  }
+  const onBrokenPipe = (error: NodeJS.ErrnoException) => {
+    if (error.code === 'EPIPE') {
+      brokenPipe = true
+      stop('SIGTERM')
+    }
+  }
+  process.on('SIGINT', stop)
+  process.on('SIGTERM', stop)
+  process.stdout.on('error', onBrokenPipe)
+  let buffer = ''
+  if (transform && child.stdout) {
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (chunk: string) => {
+      if (brokenPipe) return
+      buffer += chunk
+      let newline
+      while ((newline = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, newline).replace(/\r$/, '')
+        buffer = buffer.slice(newline + 1)
+        const formatted = transform(line)
+        if (formatted !== undefined && !brokenPipe) process.stdout.write(formatted + '\n')
+      }
+    })
+  }
+  try {
+    const [code, signal] = await once(child, 'close')
+    if (transform && buffer && !brokenPipe) {
+      const formatted = transform(buffer.replace(/\r$/, ''))
+      if (formatted !== undefined && !brokenPipe) process.stdout.write(formatted + '\n')
+    }
+    if (interrupted || brokenPipe || signal === 'SIGINT' || signal === 'SIGTERM') return
+    if (code !== 0) throw new Error(`${program} failed`)
+  } finally {
+    process.off('SIGINT', stop)
+    process.off('SIGTERM', stop)
+    if (!brokenPipe) process.stdout.off('error', onBrokenPipe)
+  }
+}
+
+export async function streamJournal(
+  targets: Service | Service[],
+  { follow, lines, transform }: { follow?: boolean, lines?: number, transform?: (line: string) => string | undefined }
+) {
+  const list = Array.isArray(targets) ? targets : [targets]
+  const args = ['--user', ...list.flatMap(service => ['-u', unit(service)]), '--no-pager', '-n', lines === undefined ? 'all' : String(lines)]
+  if (follow) args.push('-f')
+  return streamCommand('journalctl', args, undefined, transform)
 }
 
 export async function waitFor(file: string, service: Service, error: string, timeoutSeconds = 15) {
@@ -68,10 +167,12 @@ export function checkUnused() {
   }
 }
 
+export function stopService(service: Service) {
+  if (status(service)) run('systemctl', '--user', 'stop', unit(service))
+}
+
 export function stopServices() {
-  for (const service of services) {
-    if (status(service)) run('systemctl', '--user', 'stop', unit(service))
-  }
+  for (const service of services) stopService(service)
 }
 
 export function removeDockerResources() {
