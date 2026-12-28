@@ -111,6 +111,91 @@ log-format = "pretty"
 - `log-format`: default log format for `stack logs` (`"pretty"` or `"json"`).
   Precedence: `--log-format` > `STACK_LOG_FORMAT` > `config.toml` > `"pretty"`.
 
+## Run without a browser
+
+Desktop and other non-browser projects use `stack up <id>`. It runs `build`,
+`serve` and the mapped `cli` task, but no window. It runs `login` only if
+you map it explicitly, so it needs neither Playwright nor Chromium. `smoke`
+checks the saved browser session only when `login` created one.
+`stack tasks` still reports `Missing login` for a project without one. A
+headless project can ignore it. `browser up` and `browser attach` refuse an
+instance started with `stack up` without a saved browser session. Run
+`stack down <id>` first.
+
+```sh
+stack up demo --yes
+stack smoke demo
+stack down demo
+```
+
+## Test on a remote host
+
+Add a target to `.stack.toml` and pass `--target <name>` to `up`,
+`browser up` or `terminal up`. Stack never picks a target without the flag
+and has no defaults for its fields. The instance keeps the target until
+`stack down`. See [ADR 0002](docs/adr/0002-headless-instances-and-test-targets.md).
+
+```toml
+[targets.windows]
+kind = "ssh"
+host = "tester@windows-vm"
+tunnel-port = 18080
+smoke = "just:windows-smoke"
+down = "just:windows-cleanup"
+artifacts = "out/windows"
+
+[targets.mac]
+kind = "ssh"
+host = "mac-mini"
+smoke = "just:mac-smoke"
+```
+
+- `kind = "ssh"` is the only target kind. `host` is required and goes to
+  `ssh` as given. It cannot start with `-` or contain whitespace or
+  control characters. Configure keys, users, ports and host aliases in your SSH
+  config. Setup fails unless `ssh -o BatchMode=yes -o ConnectTimeout=10
+  -o ClearAllForwardings=yes -o ControlMaster=no -o ControlPath=none
+  -o ControlPersist=no -o ForwardAgent=no -o ForwardX11=no -- <host> exit`
+  succeeds. These options keep your SSH config from opening forwards or
+  leaving a control master running during the check.
+- `tunnel-port` is optional. With it, `up` forwards the instance URL to
+  `127.0.0.1:<tunnel-port>` on the host after `serve` writes the URL. Stack
+  runs `ssh -f -N -o BatchMode=yes -o ConnectTimeout=10
+  -o ExitOnForwardFailure=yes -o ControlMaster=no -o ControlPath=none
+  -o ControlPersist=no -o ForwardAgent=no -o ForwardX11=no
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3
+  -R 127.0.0.1:<tunnel-port>:<local host>:<local port> -- <host>` as the
+  `stack-<id>-tunnel` user unit and waits until the forward is up. The
+  tunnel never shares a connection with an SSH `ControlMaster`, so stopping
+  the unit closes the forward. It stops about 45 seconds after the host
+  stops answering. Setup fails and
+  tears down the instance if the port is taken on the host, the connection
+  fails, or your SSH config adds `LocalForward`, `RemoteForward` or
+  `DynamicForward` for the host, because the tunnel would open them too.
+  Stack checks this with `ssh -G` and the tunnel's own flags, so `Match`
+  blocks such as `Match sessiontype none` count, and it also fails if the
+  config drops Stack's forward, for example with `ClearAllForwardings yes`.
+  `stack smoke` and `stack up` on a running instance fail if the tunnel has
+  stopped, and `stack down` stops it.
+- Stack asks the host for its loopback address, but the host's `sshd`
+  decides where the forward listens. Keep `GatewayPorts` at `no` (the
+  default) or `clientspecified` on the host. With `GatewayPorts yes`, `sshd`
+  listens on every interface and exposes the instance to the host's
+  network. Stack does not check this setting, because reading the
+  effective value may need privileges on the host.
+- `stack smoke` runs the project's `smoke` task first, then the target's.
+  `stack down` runs the project's `down` task first, then the target's.
+  Target tasks run locally and reach the host themselves, for example with
+  `ssh`. Only target tasks see `STACK_TARGET`, `STACK_ARTIFACTS`,
+  `STACK_TARGET_HOST` and, with `tunnel-port`, `STACK_TARGET_URL`, the
+  instance URL as seen from the host. Without `tunnel-port`, the URL is only
+  on local loopback.
+- Copy screenshots and reports into `STACK_ARTIFACTS`. Without `artifacts`,
+  that is `$STACK_DIR/artifacts/<name>`, which `down` deletes. A configured
+  path is relative to the project root and is kept.
+- Failed target cleanup keeps `target-down.log` and the marker. Retry
+  `stack down <id>`.
+
 ## Choose tasks
 
 `stack tasks` lists local just recipes, mise tasks and literal targets from
@@ -118,6 +203,8 @@ the main Makefile. It skips includes and pattern rules without running Make.
 If mise reports an untrusted file, review it before running `mise trust`.
 Stack looks for `serve`, `login` and `smoke` by name. A missing required task
 or ambiguous name stops setup and prints the tasks found for each runner.
+`stack up` needs no `login`, but `stack tasks` checks every required role
+and still reports `Missing login`.
 
 Stack runs `build`, `cli` and `down` only if you map them explicitly at setup.
 Even with `--yes`, Stack skips unmapped optional tasks. Check that your
@@ -212,8 +299,8 @@ shown in the error to free the ID.
 6. `down` removes project resources left after a crash. It must tolerate
    repeated calls.
 
-Stack manages `stack-<id>-server`, `stack-<id>-browser` and
-`stack-<id>-terminal` as systemd user units. Label every Docker container,
+Stack manages `stack-<id>-server`, `stack-<id>-browser`,
+`stack-<id>-terminal` and `stack-<id>-tunnel` as systemd user units. Label every Docker container,
 named volume and network with `stack.id=$STACK_ID`. Avoid bind mounts into
 `STACK_DIR`. After a reboot, `stack down <id>` can still remove resources
 by exact label value, even if the runtime directory is gone.

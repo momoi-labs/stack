@@ -17,15 +17,19 @@ import {
 } from './logfmt'
 import { runCommandsPanel } from './panel'
 import {
-  active, checkSecrets, checkUnused, hasAnyUnit, listUnits, removeDockerResources, serviceOrder, start, stopService,
-  stopServices, streamCommand, streamJournal, waitFor, type Service, type Window
+  active, checkSecrets, checkUnused, hasAnyUnit, listUnits, probe, removeDockerResources, serviceOrder, start,
+  stopService, stopServices, streamCommand, streamJournal, waitFor, type Service, type Window
 } from './services'
-import { command, confirmServe, discover, optionalRoles, runTask, TaskFailure, type Flags, type Role, type Tasks } from './tasks'
+import { checkForwardings, checkTarget, configCommand, targetEnv, tunnelCommand, tunnelSpec, type Target } from './targets'
+import {
+  command, confirmServe, discover, optionalRoles, runTask, TaskFailure,
+  type Flags, type Label, type Role, type Tasks
+} from './tasks'
 import { cliConfig } from './window'
 
 const idPattern = /^[a-z0-9][a-z0-9-]{0,49}$/
-const roleLogNames = ['build.log', 'login.log', 'cli.log', 'smoke.log', 'down.log']
-const reservedLogs = new Set(['server.log', 'browser.log', 'terminal.log', 'bootstrap.log', 'commands.log', ...roleLogNames])
+const roleLogNames = ['build.log', 'login.log', 'cli.log', 'smoke.log', 'down.log', 'target-smoke.log', 'target-down.log']
+const reservedLogs = new Set(['server.log', 'tunnel.log', 'browser.log', 'terminal.log', 'bootstrap.log', 'commands.log', ...roleLogNames])
 const rexSessionLabel = 'stack-apps'
 
 function runtimeBase() {
@@ -45,6 +49,7 @@ export function instance(id: string) {
 }
 
 type Instance = ReturnType<typeof instance>
+type Marker = { id: string, dir: string, root: string, tasks: Tasks, optionalMapped?: boolean, mode?: 'headless', target?: Target, targetUrl?: string }
 
 export async function withLock(t: Instance, action: () => Promise<void>) {
   const lock = createServer()
@@ -66,7 +71,7 @@ function load(t: Instance) {
   if (realpathSync(t.dir) !== t.dir || !lstatSync(t.marker, { throwIfNoEntry: false })?.isFile()) {
     throw new Error('Unowned instance directory')
   }
-  let info: { id: string, dir: string, root: string, tasks: Tasks, optionalMapped?: boolean }
+  let info: Marker
   try {
     info = JSON.parse(readFileSync(t.marker, 'utf8'))
   } catch {
@@ -78,13 +83,18 @@ function load(t: Instance) {
   return info
 }
 
-function create(t: Instance, tasks: Tasks) {
+function record(t: Instance, info: Marker) {
+  writeFileSync(t.marker + '.tmp', JSON.stringify(info), { flag: 'wx' })
+  renameSync(t.marker + '.tmp', t.marker)
+}
+
+function create(t: Instance, tasks: Tasks, headless: boolean) {
   const base = dirname(t.dir)
   mkdirSync(base, { recursive: true, mode: 0o700 })
   if (realpathSync(base) !== base) throw new Error('Linked instance directory')
   checkUnused()
   mkdirSync(t.dir, { mode: 0o700 })
-  writeFileSync(t.marker, JSON.stringify({ id: t.id, dir: t.dir, root: process.cwd(), tasks, optionalMapped: true }), { flag: 'wx' })
+  writeFileSync(t.marker, JSON.stringify({ id: t.id, dir: t.dir, root: process.cwd(), tasks, optionalMapped: true, ...(headless ? { mode: 'headless' } : {}) }), { flag: 'wx' })
   mkdirSync(t.home, { mode: 0o700 })
   process.env.TMPDIR = t.dir
 }
@@ -133,11 +143,11 @@ function logCapturedLine(t: Instance, target: string, fields: Record<string, unk
   logBootstrap(t, 'INFO', target, 'task output', { ...fields, line: rawLine })
 }
 
-async function runLoggedTask(t: Instance, role: Role, task: string) {
+async function runLoggedTask(t: Instance, role: Label, task: string, env: Record<string, string> = {}) {
   const started = performance.now()
   logBootstrap(t, 'INFO', 'stack::task', 'task started', { 'stack.role': role, 'stack.task': task })
   try {
-    await runTask(role, task, (stream, line) => {
+    await runTask(role, task, env, (stream, line) => {
       logCapturedLine(t, 'stack::task', { 'stack.role': role, 'stack.stream': stream }, line)
     })
     logBootstrap(t, 'INFO', 'stack::task', 'task completed', {
@@ -296,21 +306,38 @@ async function stopRexWindow(id: string, marker: RexMarker | undefined) {
 }
 
 export async function down(t: Instance, keepLog?: string) {
+  let failure: Error | undefined
   let rexMarker: RexMarker | undefined
-  try {
-    if (existsSync(t.dir)) {
+  if (existsSync(t.dir) && realpathSync(t.dir) === t.dir && lstatSync(t.marker, { throwIfNoEntry: false })?.isFile()) {
+    try {
       load(t)
       rexMarker = readRexMarker(t.dir)
-    }
+    } catch {}
+  }
+  try {
     stopServices()
     removeDockerResources()
-  } finally {
+  } catch (error) {
+    failure = asError(error)
+  }
+  try {
     try {
-      if (existsSync(t.dir)) await cleanup(t, load(t), lstatSync(t.marker).ino, keepLog)
+      if (existsSync(t.dir)) {
+        if (realpathSync(t.dir) === t.dir && !lstatSync(t.marker, { throwIfNoEntry: false })) {
+          throw new Error(failure
+            ? `Kept ${t.dir} because it has no .stack marker. Check it and remove it`
+            : `Stopped the units and removed the Docker resources of ${t.id}, but kept ${t.dir} because it has no .stack marker. Check it and remove it`)
+        }
+        await cleanup(t, load(t), lstatSync(t.marker).ino, keepLog)
+      }
     } finally {
       if (!existsSync(t.dir) || !regularFile(t.dir, 'rex.json')) await stopRexWindow(t.id, rexMarker)
     }
+  } catch (error) {
+    if (!failure) throw error
+    failure = new Error(`${failure.message}\n${asError(error).message}`)
   }
+  if (failure) throw failure
 }
 
 function asError(error: unknown) {
@@ -318,18 +345,32 @@ function asError(error: unknown) {
 }
 
 async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number, keepLog?: string) {
-  let failure
+  let failure: Error | undefined
   const keep = [keepLog]
-  if (existsSync(info.root) && info.tasks.down) {
-    const retry = existsSync(join(t.dir, 'down.log'))
+  const rootExists = existsSync(info.root)
+  const attempt = async (log: string, action: () => unknown) => {
+    const retry = existsSync(join(t.dir, log))
     try {
-      process.chdir(info.root)
-      await runTask('down', info.tasks.down)
+      await action()
     } catch (error) {
-      failure = asError(error)
+      const next = asError(error)
       if (error instanceof TaskFailure) keep.push(error.log)
-      if (retry) failure.message += `\nFix the task or remove ${t.dir}`
+      if (retry) next.message += `\nFix the task or remove ${t.dir}`
+      failure = failure ? new Error(`${failure.message}\n${next.message}`) : next
     }
+  }
+  const { target } = info
+  if (rootExists && info.tasks.down) {
+    await attempt('down.log', () => {
+      process.chdir(info.root)
+      return runTask('down', info.tasks.down!)
+    })
+  }
+  if (rootExists && target?.down) {
+    await attempt('target-down.log', () => {
+      process.chdir(info.root)
+      return runTask('target-down', target.down!, targetEnv(target, info.targetUrl))
+    })
   }
   if (load(t).root !== info.root || lstatSync(t.marker).ino !== inode) throw new Error('Instance changed')
   rmSync(browserTmp(), { recursive: true, force: true })
@@ -341,23 +382,30 @@ async function cleanup(t: Instance, info: ReturnType<typeof load>, inode: number
     if (!keep.includes(path) && path !== t.marker) remove(path)
   }
   if (failure) throw failure
-  if (info.tasks.down) {
-    writeFileSync(t.marker + '.tmp', JSON.stringify({ ...info, tasks: {} }), { flag: 'wx' })
-    renameSync(t.marker + '.tmp', t.marker)
-  }
+  if (info.tasks.down || target) record(t, { ...info, tasks: {}, target: undefined, targetUrl: undefined })
 }
 
 function ready(t: Instance) {
   return existsSync(t.ready) && active('server')
 }
 
+function checkTunnel(t: Instance, info: Marker) {
+  if (info.target?.tunnelPort && !active('tunnel')) throw new Error(`SSH tunnel stopped. Run stack down ${t.id} and set it up again`)
+}
+
 export async function smoke(t: Instance, flags: Flags) {
   const current = existsSync(t.dir) ? load(t) : undefined
   if (current?.root !== process.cwd() || !ready(t)) throw new Error('Instance not ready')
-  const { tasks } = discover({ ...current.tasks, ...flags })
-  const { state } = read()
+  const { tasks } = discover({ ...current.tasks, ...flags }, current.mode === 'headless')
+  const browser = current.mode !== 'headless' || existsSync(join(t.dir, 'browser.json'))
+  const state = browser ? read().state : undefined
+  checkTunnel(t, current)
   await runLoggedTask(t, 'smoke', tasks.smoke!)
-  checkSecrets(state)
+  if (current.target?.smoke) {
+    checkTunnel(t, current)
+    await runLoggedTask(t, 'target-smoke', current.target.smoke, targetEnv(current.target, current.targetUrl))
+  }
+  if (state) checkSecrets(state)
   console.log('smoke passed')
 }
 
@@ -385,14 +433,36 @@ async function open(t: Instance, window: Window) {
   console.log(window + (running ? ' already running ' : ' ready ') + t.id)
 }
 
+const tunnelEnv = ['SSH_AUTH_SOCK']
+
+function checkTunnelConfig(host: string, port: number, url: string) {
+  let config
+  try {
+    config = probe(configCommand(host, port, url), { env: tunnelEnv })
+  } catch {
+    throw new Error(`Could not read the SSH config for ${host}`)
+  }
+  checkForwardings(host, config, tunnelSpec(url, port).config)
+}
+
+function startTunnel(host: string, port: number, url: string) {
+  try {
+    start('tunnel', tunnelCommand(host, port, url), { type: 'forking', env: tunnelEnv })
+  } catch {
+    throw new Error(`Could not forward port ${port} on ${host} over SSH. Check that the host is reachable and the port is free there`)
+  }
+  if (!active('tunnel')) throw new Error(`SSH tunnel to ${host} stopped`)
+  console.log(`forwarding ${tunnelSpec(url, port).url} on ${host}`)
+}
+
 function checkInterrupted() {
   if (process.exitCode) throw new Error('Setup interrupted')
 }
 
 async function setup(
   t: Instance,
-  window: Window,
-  { tasks, list, urlTimeout }: ReturnType<typeof discover>,
+  window: Window | undefined,
+  { tasks, list, urlTimeout, target }: ReturnType<typeof discover>,
   rex?: { enabled: boolean, explicit: boolean, format: LogFormat }
 ) {
   const interrupt = (signal: string) => {
@@ -430,13 +500,24 @@ async function setup(
       duration_ms: roundMs(performance.now() - serverStarted)
     })
     checkInterrupted()
-    await runLoggedTask(t, 'login', tasks.login!)
-    read()
+    if (tasks.login) {
+      await runLoggedTask(t, 'login', tasks.login)
+      read()
+    }
     if (tasks.cli) {
       await runLoggedTask(t, 'cli', tasks.cli)
       cliConfig()
     }
     checkInterrupted()
+    if (target) {
+      if (target.tunnelPort) checkTunnelConfig(target.host, target.tunnelPort, liveUrl)
+      checkTarget(target)
+      targetEnv(target)
+      const targetUrl = target.tunnelPort ? tunnelSpec(liveUrl, target.tunnelPort).url : undefined
+      record(t, { ...load(t), target, ...(targetUrl ? { targetUrl } : {}) })
+      if (target.tunnelPort) startTunnel(target.host, target.tunnelPort, liveUrl)
+      checkInterrupted()
+    }
     if (!active('server')) throw new Error('Server stopped during setup')
     writeFileSync(t.ready, '')
     writeCommandsLog(t, !!tasks.cli, liveUrl)
@@ -444,7 +525,8 @@ async function setup(
       'stack.url': liveUrl,
       duration_ms: roundMs(performance.now() - setupStarted)
     })
-    await open(t, window)
+    if (window) await open(t, window)
+    else console.log('ready ' + t.id)
     checkInterrupted()
   } catch (error) {
     try {
@@ -461,7 +543,7 @@ async function setup(
 
 export async function launch(
   t: Instance,
-  window: Window,
+  window: Window | undefined,
   attach: boolean,
   flags: Flags,
   yes: boolean,
@@ -469,12 +551,20 @@ export async function launch(
 ) {
   const current = existsSync(t.dir) ? load(t) : undefined
   const running = current && ready(t)
+  if (running && flags.target !== undefined && flags.target !== current.target?.name) {
+    throw new Error(`Run stack down ${t.id} before changing the target`)
+  }
+  if (running && window === 'browser' && current.mode === 'headless' && !existsSync(join(t.dir, 'browser.json'))) {
+    throw new Error(`Instance ${t.id} is headless (started with stack up) and has no browser session. ` +
+      `Run stack down ${t.id}, then stack browser up ${t.id}`)
+  }
   if (attach) {
     if (running) {
+      checkTunnel(t, current)
       if (window === 'terminal' && !current.tasks.cli) throw new Error(basename(current.root) + ' has no CLI')
       if (existsSync(current.root)) process.chdir(current.root)
       else if (window === 'terminal') throw new Error('Project directory not found: ' + current.root)
-      return open(t, window)
+      return open(t, window!)
     }
     if (window === 'terminal') {
       if (current && !current.tasks.cli) throw new Error(basename(current.root) + ' has no CLI')
@@ -493,12 +583,14 @@ export async function launch(
     throw new Error(`Instance not ready. Run stack ${window} up ${t.id}`)
   }
   if (current && current.root !== process.cwd()) throw new Error('Wrong project directory')
-  const project = discover(running ? { ...current.tasks, ...flags } : flags)
+  const project = discover(running ? { ...current.tasks, ...flags, target: undefined } : flags,
+    running ? current.mode === 'headless' : !window)
   if (window === 'terminal' && !(running ? current.tasks.cli : project.tasks.cli)) {
     const hint = project.hasCliTask ? ' (map one with --cli runner:task at setup)' : ''
     throw new Error(basename(process.cwd()) + ' has no CLI' + hint)
   }
   if (running) {
+    checkTunnel(t, current)
     if (rex?.enabled) {
       try {
         await openRexLogs(t, current, { format: rex.format })
@@ -507,11 +599,11 @@ export async function launch(
         console.error('stack:', asError(error).message + '; continuing without Rex panel')
       }
     }
-    return open(t, window)
+    return window ? open(t, window) : console.log('already running ' + t.id)
   }
   if (!yes) await confirmServe(project)
   if (current) await down(t)
-  create(t, project.tasks)
+  create(t, project.tasks, !window)
   await setup(t, window, project, rex)
 }
 

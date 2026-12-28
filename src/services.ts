@@ -6,9 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { read } from './helper'
 
 export type Window = 'browser' | 'terminal'
-export type Service = 'server' | Window
-export const serviceOrder: Service[] = ['server', 'browser', 'terminal']
-const services: Service[] = ['browser', 'terminal', 'server']
+export type Service = 'server' | 'tunnel' | Window
+export const serviceOrder: Service[] = ['server', 'tunnel', 'browser', 'terminal']
+const services: Service[] = ['browser', 'terminal', 'tunnel', 'server']
 
 export function unit(service: Service) {
   return `stack-${process.env.STACK_ID}-${service}.service`
@@ -43,7 +43,7 @@ export function listUnits(): Map<string, Partial<Record<Service, string>>> {
   const output = run('systemctl', '--user', 'list-units', '--all', '--full', '--plain', '--no-legend', '--no-pager', 'stack-*.service')
   const map = new Map<string, Partial<Record<Service, string>>>()
   for (const line of output.split('\n')) {
-    const match = /^(stack-([a-z0-9][a-z0-9-]{0,49})-(server|browser|terminal)\.service)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line.trim())
+    const match = /^(stack-([a-z0-9][a-z0-9-]{0,49})-(server|tunnel|browser|terminal)\.service)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line.trim())
     if (!match) continue
     const [, name, id, service, load, activeState, , description] = match
     if (load === 'not-found' || activeState === 'inactive' || description.trim() !== 'stack ' + name) continue
@@ -68,17 +68,25 @@ function serviceLogPath(service: Service) {
   return file
 }
 
-export function start(service: Service, command: string[]) {
-  const name = unit(service)
-  const log = serviceLogPath(service)
+function unitArgs(type: string, env: string[]) {
   const keys = ['PATH', 'TMPDIR', 'PLAYWRIGHT_BROWSERS_PATH', 'STACK_ID', 'STACK_DIR', 'STACK_HOME',
     'STACK_LOGIN_HELPER', 'STACK_HEADLESS', 'MISE_CONFIG_DIR', 'MISE_STATE_DIR', 'MISE_DATA_DIR', 'MISE_CACHE_DIR',
-    'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP']
-  run('systemd-run', '--user', '--quiet', '--collect', '--service-type=exec', '--same-dir',
-    '--unit=' + name, '--description=stack ' + name, '--expand-environment=no',
-    '--property=UMask=0077', '--property=StandardOutput=append:' + log, '--property=StandardError=append:' + log,
-    '--property=UnsetEnvironment=DEBUG PWDEBUG NODE_DEBUG',
-    ...keys.filter(key => process.env[key]).map(key => '--setenv=' + key), '--', ...command)
+    'DISPLAY', 'WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR', 'XDG_SESSION_TYPE', 'XDG_CURRENT_DESKTOP', ...env]
+  return ['--user', '--quiet', '--collect', '--service-type=' + type, '--same-dir', '--expand-environment=no',
+    '--property=UMask=0077',
+    '--property=UnsetEnvironment=DEBUG PWDEBUG NODE_DEBUG STACK_TARGET STACK_TARGET_HOST STACK_TARGET_URL STACK_ARTIFACTS',
+    ...keys.filter(key => process.env[key]).map(key => '--setenv=' + key)]
+}
+
+export function start(service: Service, command: string[], { type = 'exec', env = [] as string[] } = {}) {
+  const name = unit(service)
+  const log = serviceLogPath(service)
+  run('systemd-run', ...unitArgs(type, env), '--unit=' + name, '--description=stack ' + name,
+    '--property=StandardOutput=append:' + log, '--property=StandardError=append:' + log, '--', ...command)
+}
+
+export function probe(command: string[], { env = [] as string[] } = {}) {
+  return run('systemd-run', ...unitArgs('exec', env), '--pipe', '--wait', '--', ...command)
 }
 
 export async function streamCommand(
