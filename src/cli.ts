@@ -7,7 +7,7 @@ import { down, formatInstances, instance, launch, listInstances, logs, smoke, wi
 import { resolveLogFormat } from './logfmt'
 import { discover, optionalRoles, roles, type Flags, type Role } from './tasks'
 
-const usage = 'Usage: stack browser|terminal up|attach <id> | open|smoke|down <id> | list|ps | logs [-f|--rex] <id> | tasks'
+const usage = 'Usage: stack browser|terminal up|attach <id> | up|open|smoke|down <id> | list|ps | logs [-f|--rex] <id> | tasks'
 
 function logOptions(values: {
   follow?: boolean
@@ -83,6 +83,7 @@ async function main() {
       help: { type: 'boolean', short: 'h' },
       yes: { type: 'boolean' },
       'url-timeout': { type: 'string' },
+      target: { type: 'string' },
       json: { type: 'boolean' },
       follow: { type: 'boolean', short: 'f' },
       lines: { type: 'string', short: 'n' },
@@ -125,6 +126,7 @@ Commands
   browser up|attach <id>    Open or reopen a signed-in browser (attach works from any directory)
   open <id>                 Reopen or focus the signed-in browser (works from any directory)
   terminal up|attach <id>   Open or reopen a terminal with the project CLI (attach works from any directory)
+  up <id>                   Start the instance without a browser or terminal
   smoke <id>                Run the project's smoke test
   down <id>                 Stop the instance and delete its state (works from any directory)
   list | ps                 List stack instances (works from any directory)
@@ -134,6 +136,7 @@ Commands
 Options
   --yes                     Skip the serve confirmation
   --url-timeout <seconds>   Set how long to wait for the server URL
+  --target <name>           Use [targets.<name>] from .stack.toml at setup
   --json                    Output JSON (for list/ps)
   -f, --follow              Follow log output (for logs)
   -n, --lines <count>       Show the last <count> log lines (for logs)
@@ -177,9 +180,14 @@ Set STACK_HEADLESS=1 for headless browser, STACK_REX=1 to open Rex on up, STACK_
     const t = instance(arg)
     return withLock(t, () => launch(t, 'browser', true, flags, false))
   }
-  if ((action === 'down' || action === 'smoke') && positionals.length === 2) {
+  if ((action === 'down' || action === 'smoke') && positionals.length === 2 && flags.target === undefined) {
     const t = instance(arg)
     return withLock(t, () => action === 'down' ? down(t) : smoke(t, flags))
+  }
+  if (action === 'up' && positionals.length === 2) {
+    const t = instance(arg)
+    const rexOpt = { ...resolveRexOption(rex, noRex), format: resolveLogFormat(logFormat, loadUserConfig()['log-format']) }
+    return withLock(t, () => launch(t, undefined, false, flags, !!yes, rexOpt))
   }
   if ((action === 'browser' || action === 'terminal') && ['up', 'attach'].includes(arg) && positionals.length === 3) {
     const t = instance(id)

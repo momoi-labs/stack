@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
 const { execFileSync, spawn, spawnSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
-const { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs')
+const { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs')
 const { basename, join } = require('node:path')
 const { test } = require('node:test')
 
@@ -54,6 +54,8 @@ test('prints usage on stdout for both help flags outside a project', t => {
     assert.match(help, /logs \[-f\|--rex\] <id>/)
     assert.match(help, /--yes\b/)
     assert.match(help, /--url-timeout <seconds>/)
+    assert.match(help, /--target <name>/)
+    assert.match(help, /^  up <id> /m)
     assert.match(help, /--json\b/)
     assert.match(help, /-f, --follow\b/)
     assert.match(help, /-n, --lines <count>/)
@@ -271,6 +273,342 @@ test('maps a .test hostname to loopback for login and the persistent browser', t
   assert.equal(readFileSync(p.cwd + '/visits', 'utf8'), 'account\naccount\n')
 })
 
+function fakeTool(p, name, script) {
+  p.write(name, '#!/bin/sh\n' + script)
+  chmodSync(join(p.cwd, name), 0o700)
+  p.env.PATH = p.cwd + ':' + p.env.PATH
+}
+
+test('up runs a headless instance without login or Chromium and smoke skips the browser session', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('check.cjs', `fetch(require('node:fs').readFileSync(process.env.STACK_DIR + '/url', 'utf8'))
+    .then(response => process.exit(response.status === 200 ? 0 : 1))`)
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\tnode check.cjs\n')
+  p.env.PLAYWRIGHT_BROWSERS_PATH = p.cwd + '/no-browsers'
+  assert.match(p.fails('browser', 'up', p.id, '--yes'), /Missing login/)
+  assert.match(p.ok('up', p.id, '--yes'), new RegExp('^ready ' + p.id + '\\n$'))
+  assert(p.active('server'))
+  assert(!p.active('browser'))
+  assert(!existsSync(p.dir + '/browser.json'))
+  assert.match(p.ok('up', p.id), /already running/)
+  for (const action of ['up', 'attach']) {
+    assert.equal(p.fails('browser', action, p.id), `stack: Instance ${p.id} is headless (started with stack up) ` +
+      `and has no browser session. Run stack down ${p.id}, then stack browser up ${p.id}\n`)
+  }
+  p.write('.stack.toml', 'serve = [\n')
+  assert.match(p.fails('tasks'), /Invalid \.stack\.toml/)
+  assert.equal(p.fails('browser', 'attach', p.id), `stack: Instance ${p.id} is headless (started with stack up) ` +
+    `and has no browser session. Run stack down ${p.id}, then stack browser up ${p.id}\n`)
+  rmSync(p.cwd + '/.stack.toml')
+  assert(!p.active('browser'))
+  assert.equal(p.ok('smoke', p.id), 'smoke passed\n')
+  assert.match(p.fails('smoke', p.id, '--target', 'win'), /^stack: Usage/)
+  p.ok('down', p.id)
+  assert(!p.active('server'))
+  assert(!existsSync(p.dir))
+  assert(!existsSync(p.cwd + '/no-browsers'))
+})
+
+test('rejects target kinds other than ssh, a missing host and invalid tunnel ports', t => {
+  const p = project(t)
+  p.write('Makefile', 'serve login smoke:\n\ttrue\n')
+  assert.match(p.fails('tasks', '--target', 'mac'), /Missing \[targets.mac\]/)
+  p.write('.stack.toml', '[targets.win]\nkind = "libvirt"\nhost = "win"\n')
+  assert.match(p.fails('tasks', '--target', 'win'), /targets.win.kind must be "ssh"/)
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\n')
+  assert.match(p.fails('tasks', '--target', 'win'), /targets.win.host must be a non-empty string/)
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "-oProxyCommand=x"\n')
+  assert.match(p.fails('tasks', '--target', 'win'), /targets.win.host must be a non-empty string/)
+  for (const port of ['0', '65536', '1.5', '"8080"']) {
+    p.write('.stack.toml', `[targets.win]\nkind = "ssh"\nhost = "win"\ntunnel-port = ${port}\n`)
+    assert.match(p.fails('tasks', '--target', 'win'), /targets.win.tunnel-port must be a port number from 1 to 65535/)
+  }
+  for (const host of ['user@win vm', 'win\\tvm', 'win\\nvm', 'win\\u007F']) {
+    p.write('.stack.toml', `[targets.win]\nkind = "ssh"\nhost = "${host}"\n`)
+    assert.match(p.fails('tasks', '--target', 'win'), /targets.win.host must not contain whitespace or control characters/)
+  }
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = ""\n')
+  assert.match(p.fails('tasks', '--target', 'win'), /targets.win.host must be a non-empty string/)
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "win"\ntunnel-port = 18080\n')
+  p.ok('tasks', '--target', 'win')
+})
+
+test('runs the tunnel without connection sharing, agent or X11 forwarding', () => {
+  const { tunnelCommand } = require('../dist/targets')
+  assert.deepEqual(tunnelCommand('user@win', 18080, 'http://127.0.0.1:4321'), ['ssh', '-f', '-N',
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ExitOnForwardFailure=yes',
+    '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no',
+    '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',
+    '-R', '127.0.0.1:18080:127.0.0.1:4321', '--', 'user@win'])
+})
+
+test('checks the host without forwardings, connection sharing, agent or X11 forwarding', () => {
+  const { checkCommand } = require('../dist/targets')
+  assert.deepEqual(checkCommand('user@win'), ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+    '-o', 'ClearAllForwardings=yes', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', '-o', 'ControlPersist=no',
+    '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '--', 'user@win', 'exit'])
+})
+
+test('maps the instance URL to a loopback reverse forward on the target', () => {
+  const { tunnelSpec } = require('../dist/targets')
+  assert.deepEqual(tunnelSpec('http://127.0.0.1:4321', 18080), { forward: '127.0.0.1:18080:127.0.0.1:4321',
+    config: '[127.0.0.1]:18080 [127.0.0.1]:4321', url: 'http://127.0.0.1:18080/' })
+  assert.deepEqual(tunnelSpec('https://console.demo.test/app?x=1', 8443), { forward: '127.0.0.1:8443:127.0.0.1:443',
+    config: '[127.0.0.1]:8443 [127.0.0.1]:443', url: 'https://127.0.0.1:8443/app?x=1' })
+  assert.deepEqual(tunnelSpec('http://[::1]:5000', 80),
+    { forward: '127.0.0.1:80:[::1]:5000', config: '[127.0.0.1]:80 [::1]:5000', url: 'http://127.0.0.1/' })
+  assert.throws(() => tunnelSpec('http://10.0.0.5:80', 18080), /Expected a local HTTP or HTTPS URL/)
+})
+
+test('reads the SSH config with the exact tunnel flags, including -N for Match sessiontype none', () => {
+  const { configCommand, tunnelCommand } = require('../dist/targets')
+  const [ssh, ...args] = tunnelCommand('user@win', 18080, 'http://[::1]:4321')
+  assert.deepEqual(configCommand('user@win', 18080, 'http://[::1]:4321'), [ssh, '-G', ...args])
+  assert(args.includes('-N'))
+  assert.deepEqual(args.slice(-4), ['-R', '127.0.0.1:18080:[::1]:4321', '--', 'user@win'])
+})
+
+test('accepts only the tunnel forward in the effective SSH config', () => {
+  const { checkForwardings } = require('../dist/targets')
+  const config = (...lines) => ['user tester', 'hostname win', 'clearallforwardings no', 'sessiontype none', ...lines,
+    'forwardagent no', ''].join('\n')
+  const v4 = '[127.0.0.1]:18080 [127.0.0.1]:4321'
+  const v6 = '[127.0.0.1]:18080 [::1]:5000'
+  checkForwardings('win', config('remoteforward ' + v4), v4)
+  checkForwardings('win', config('remoteforward ' + v6), v6)
+  assert.throws(() => checkForwardings('win', config().replace('clearallforwardings no', 'clearallforwardings yes'), v4),
+    /Your SSH config drops the tunnel's RemoteForward for win, for example with ClearAllForwardings/)
+  assert.throws(() => checkForwardings('win', config('localforward 5432 [127.0.0.1]:5432', 'remoteforward ' + v4), v4),
+    /^Error: Your SSH config adds localforward for win\. Remove them/)
+  assert.throws(() => checkForwardings('win', config('dynamicforward 1080', 'remoteforward ' + v4), v4),
+    /adds dynamicforward for win/)
+  assert.throws(() => checkForwardings('win', config('remoteforward ' + v4, 'remoteforward [127.0.0.1]:2222 [127.0.0.1]:22'), v4),
+    /adds remoteforward for win/)
+  assert.throws(() => checkForwardings('win', config('remoteforward ' + v6), v4), /adds remoteforward for win/)
+  assert.throws(() => checkForwardings('win', config('remoteforward ' + v4, 'remoteforward ' + v4), v4), /adds remoteforward for win/)
+  assert.throws(() => checkForwardings('win', config('localforward 1 [127.0.0.1]:1', 'dynamicforward 2'), v4),
+    /adds localforward, dynamicforward for win/)
+})
+
+function fakeSsh(p) {
+  const log = p.cwd + '/ssh.log'
+  fakeTool(p, 'ssh', `[ -e "${log}.fail" ] && exit 255
+echo "$*" >> "${log}"
+case " $* " in
+  *" -G "*)
+    echo "user tester"
+    [ -e "${log}.forward" ] && echo "localforward [127.0.0.1]:5432 [127.0.0.1]:5432"
+    [ -e "${log}.clear" ] && exit 0
+    while [ $# -gt 0 ]; do [ "$1" = -R ] && fwd=$2; shift; done
+    rest=\${fwd#127.0.0.1:}
+    addr=\${fwd%:*}
+    addr=\${addr#127.0.0.1:*:}
+    addr=\${addr#\\[}
+    echo "remoteforward [127.0.0.1]:\${rest%%:*} [\${addr%]}]:\${fwd##*:}"
+    ;;
+  *" -f "*)
+    [ -e "${log}.busy" ] && { echo "Error: remote port forwarding failed" >&2; exit 255; }
+    sleep 600 </dev/null >/dev/null 2>&1 &
+    ;;
+esac
+exit 0
+`)
+  return log
+}
+
+test('an SSH target checks the host, runs its smoke task against the instance and cleans up on down', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  const log = fakeSsh(p)
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\n' +
+    'mac-smoke:\n\tssh -- "$$STACK_TARGET_HOST" run-tests "$$(cat "$$STACK_DIR/url")" "$${STACK_TARGET_URL-none}"\n' +
+    '\techo ok > "$$STACK_ARTIFACTS/result.txt"\n' +
+    'mac-down:\n\tssh -- "$$STACK_TARGET_HOST" cleanup "$$STACK_ID"\n')
+  p.write('.stack.toml', '[targets.mac]\nkind = "ssh"\nhost = "mac-mini"\nsmoke = "make:mac-smoke"\ndown = "make:mac-down"\n')
+  p.env.STACK_TARGET_URL = 'http://stale.test/'
+  writeFileSync(log + '.fail', '')
+  assert.match(p.fails('up', p.id, '--yes', '--target', 'mac'), /Could not reach mac-mini over SSH/)
+  assert(!existsSync(p.dir))
+  assert(!existsSync(log))
+  assert(!p.active('server'))
+  rmSync(log + '.fail')
+  assert.match(p.ok('up', p.id, '--yes', '--target', 'mac'), new RegExp('^ready ' + p.id + '\\n$'))
+  assert(!p.active('tunnel'))
+  assert.match(p.fails('up', p.id, '--target', 'other'), /before changing the target/)
+  const url = readFileSync(p.dir + '/url', 'utf8')
+  assert.equal(p.ok('smoke', p.id), 'smoke passed\n')
+  assert.equal(readFileSync(p.dir + '/artifacts/mac/result.txt', 'utf8'), 'ok\n')
+  p.ok('down', p.id)
+  assert.equal(readFileSync(log, 'utf8'),
+    `-o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes -o ControlMaster=no -o ControlPath=none -o ControlPersist=no -o ForwardAgent=no -o ForwardX11=no -- mac-mini exit\n-- mac-mini run-tests ${url} none\n-- mac-mini cleanup ${p.id}\n`)
+  assert(!existsSync(p.dir))
+  p.ok('down', p.id)
+})
+
+test('an SSH target with tunnel-port forwards the instance to the host and stops the tunnel on down', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  const log = fakeSsh(p)
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\n' +
+    'win-smoke:\n\tprintf "%s" "$$STACK_TARGET_URL" > "$$STACK_ARTIFACTS/url.txt"\n' +
+    'win-down:\n\tprintf "%s" "$$STACK_TARGET_URL" > "$$STACK_ARTIFACTS/down.txt"\n')
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "user@win"\ntunnel-port = 18080\n' +
+    'smoke = "make:win-smoke"\ndown = "make:win-down"\nartifacts = "out"\n')
+  const output = p.ok('up', p.id, '--yes', '--target', 'win')
+  assert.equal(output, `forwarding http://127.0.0.1:18080/ on user@win\nready ${p.id}\n`)
+  assert(p.active('server'))
+  assert(p.active('tunnel'))
+  const port = new URL(readFileSync(p.dir + '/url', 'utf8')).port
+  const tunnel = '-f -N -o BatchMode=yes -o ConnectTimeout=10 -o ExitOnForwardFailure=yes ' +
+    '-o ControlMaster=no -o ControlPath=none -o ControlPersist=no -o ForwardAgent=no -o ForwardX11=no ' +
+    `-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -R 127.0.0.1:18080:127.0.0.1:${port} -- user@win\n`
+  assert.equal(readFileSync(log, 'utf8'), `-G ${tunnel}-o BatchMode=yes -o ConnectTimeout=10 -o ClearAllForwardings=yes -o ControlMaster=no -o ControlPath=none -o ControlPersist=no -o ForwardAgent=no -o ForwardX11=no -- user@win exit\n${tunnel}`)
+  assert.equal(JSON.parse(readFileSync(p.dir + '/.stack', 'utf8')).targetUrl, 'http://127.0.0.1:18080/')
+  const unit = execFileSync('systemctl', ['--user', 'show', '-p', 'Description,Type', `stack-${p.id}-tunnel.service`], { encoding: 'utf8' })
+  assert.match(unit, new RegExp(`Description=stack stack-${p.id}-tunnel.service`))
+  assert.match(unit, /Type=forking/)
+  const unset = execFileSync('systemctl', ['--user', 'show', '-p', 'UnsetEnvironment', '--value', `stack-${p.id}-server.service`],
+    { encoding: 'utf8' }).trim().split(' ')
+  for (const key of ['STACK_TARGET', 'STACK_TARGET_HOST', 'STACK_TARGET_URL', 'STACK_ARTIFACTS']) assert(unset.includes(key), key)
+  assert.equal(p.ok('smoke', p.id), 'smoke passed\n')
+  assert.equal(readFileSync(p.cwd + '/out/url.txt', 'utf8'), 'http://127.0.0.1:18080/')
+  execFileSync('systemctl', ['--user', 'stop', `stack-${p.id}-tunnel.service`])
+  assert.match(p.fails('smoke', p.id), new RegExp(`SSH tunnel stopped\\. Run stack down ${p.id}`))
+  p.ok('down', p.id)
+  assert(!p.active('tunnel'))
+  assert(!p.active('server'))
+  assert(!existsSync(p.dir))
+  assert.equal(readFileSync(p.cwd + '/out/down.txt', 'utf8'), 'http://127.0.0.1:18080/')
+})
+
+test('a failed tunnel tears down the instance and down stops a running tunnel even without the marker', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  const log = fakeSsh(p)
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\nwin-down:\n\ttouch target-down\n')
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "win"\ntunnel-port = 18080\ndown = "make:win-down"\nartifacts = "out"\n')
+  writeFileSync(log + '.busy', '')
+  assert.equal(p.fails('up', p.id, '--yes', '--target', 'win'),
+    'stack: Could not forward port 18080 on win over SSH. Check that the host is reachable and the port is free there\n')
+  assert(!p.active('tunnel'))
+  assert(!p.active('server'))
+  assert(!existsSync(p.dir))
+  assert(existsSync(p.cwd + '/target-down'))
+  rmSync(log + '.busy')
+  rmSync(p.cwd + '/out', { recursive: true })
+  writeFileSync(log + '.forward', '')
+  assert.match(p.fails('up', p.id, '--yes', '--target', 'win'),
+    /Your SSH config adds localforward for win\. Remove them or use another host alias for the tunnel/)
+  assert(!p.active('server'))
+  assert(!existsSync(p.dir))
+  rmSync(log + '.forward')
+  writeFileSync(log + '.clear', '')
+  assert.match(p.fails('up', p.id, '--yes', '--target', 'win'),
+    /Your SSH config drops the tunnel's RemoteForward for win/)
+  assert(!p.active('server'))
+  assert(!existsSync(p.dir))
+  rmSync(log + '.clear')
+  writeFileSync(log + '.fail', '')
+  assert.match(p.fails('up', p.id, '--yes', '--target', 'win'), /Could not read the SSH config for win/)
+  rmSync(log + '.fail')
+  assert(!existsSync(p.cwd + '/out'))
+  p.ok('up', p.id, '--yes', '--target', 'win')
+  assert(p.active('tunnel'))
+  rmSync(p.dir, { recursive: true, force: true })
+  assert.match(p.fails('up', p.id, '--yes'), /Instance already has resources/)
+  p.ok('down', p.id)
+  assert(!p.active('tunnel'))
+  assert(!p.active('server'))
+})
+
+test('up and smoke refuse an instance whose tunnel stopped, even without a target smoke task', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  fakeSsh(p)
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttouch smoked\n')
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "win"\ntunnel-port = 18080\n')
+  p.ok('up', p.id, '--yes', '--target', 'win')
+  assert.match(p.ok('up', p.id), /already running/)
+  execFileSync('systemctl', ['--user', 'stop', `stack-${p.id}-tunnel.service`])
+  const stopped = new RegExp(`SSH tunnel stopped\\. Run stack down ${p.id} and set it up again`)
+  assert.match(p.fails('up', p.id), stopped)
+  assert.match(p.fails('smoke', p.id), stopped)
+  assert(!existsSync(p.cwd + '/smoked'))
+  assert(p.active('server'))
+  assert(existsSync(p.dir + '/ready'))
+})
+
+test('target tasks get the target variables only in their own environment and down runs them after the project task', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  const log = fakeSsh(p)
+  const record = name => `\techo "${name} $\${STACK_TARGET-none} $\${STACK_TARGET_URL-none} $\${STACK_ARTIFACTS-none}" >> calls\n`
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n' + record('smoke') + 'bye:\n' + record('down') +
+    'win-down:\n' + record('target-down'))
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "win"\ntunnel-port = 18080\ndown = "make:win-down"\nartifacts = "out"\n')
+  writeFileSync(log + '.busy', '')
+  p.fails('up', p.id, '--yes', '--target', 'win', '--down', 'make:bye')
+  assert.equal(readFileSync(p.cwd + '/calls', 'utf8'),
+    `down none none none\ntarget-down win http://127.0.0.1:18080/ ${p.cwd}/out\n`)
+  rmSync(log + '.busy')
+  writeFileSync(p.cwd + '/calls', '')
+  p.ok('up', p.id, '--yes', '--target', 'win', '--down', 'make:bye')
+  p.ok('smoke', p.id)
+  p.ok('down', p.id)
+  assert.equal(readFileSync(p.cwd + '/calls', 'utf8'),
+    `smoke none none none\ndown none none none\ntarget-down win http://127.0.0.1:18080/ ${p.cwd}/out\n`)
+})
+
+test('a failed target down keeps the tunnel URL in the marker for the retry', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  fakeSsh(p)
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\nwin-down:\n\texit 1\n')
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "win"\ntunnel-port = 18080\ndown = "make:win-down"\n')
+  p.ok('up', p.id, '--yes', '--target', 'win')
+  try {
+    assert.match(p.fails('down', p.id), /target-down \(make:win-down\) failed/)
+    assert.deepEqual(readdirSync(p.dir).sort(), ['.stack', 'target-down.log'])
+    assert(!p.active('tunnel'))
+  } finally {
+    p.write('Makefile', 'win-down:\n\tprintf "%s" "$$STACK_TARGET_URL" > retried\n')
+  }
+  p.ok('down', p.id)
+  assert.equal(readFileSync(p.cwd + '/retried', 'utf8'), 'http://127.0.0.1:18080/')
+  assert(!existsSync(p.dir))
+})
+
+test('loads a 0.1 marker without mode, target or optional mappings', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\nbye:\n\ttouch ran-down\n')
+  p.ok('up', p.id, '--yes', '--down', 'make:bye')
+  const marker = JSON.parse(readFileSync(p.dir + '/.stack', 'utf8'))
+  assert.equal(marker.mode, 'headless')
+  writeFileSync(p.dir + '/.stack', JSON.stringify({ id: marker.id, dir: marker.dir, root: marker.root, tasks: marker.tasks }))
+  assert.match(p.fails('smoke', p.id), /Missing login/)
+  p.ok('down', p.id)
+  assert(!existsSync(p.cwd + '/ran-down'))
+  assert(!existsSync(p.dir))
+})
+
+test('down without a down task deletes the instance when the project root became a file', t => {
+  const p = project(t)
+  const root = p.cwd + '/app'
+  mkdirSync(root)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), root + '/app.cjs')
+  writeFileSync(root + '/Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\n')
+  const up = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'up', p.id, '--yes'], { cwd: root, env: p.env, encoding: 'utf8' })
+  assert.equal(up.status, 0, up.stderr)
+  writeFileSync(p.dir + '/secret', 'token', { mode: 0o600 })
+  rmSync(root, { recursive: true })
+  writeFileSync(root, '')
+  p.ok('down', p.id)
+  assert(!p.active('server'))
+  assert(!existsSync(p.dir))
+})
+
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: 'pipe' }).trim()
 
 function dockerProject(t) {
@@ -278,6 +616,11 @@ function dockerProject(t) {
     return t.skip('Docker CLI or daemon unavailable')
   }
   const p = project(t)
+  addDockerResources(t, p)
+  return p
+}
+
+function addDockerResources(t, p) {
   const label = 'stack.id=' + p.id
   const image = docker('image', 'ls', '-q', 'alpine').split('\n')[0] || 'alpine:3.23'
   t.after(() => {
@@ -288,7 +631,6 @@ function dockerProject(t) {
   docker('network', 'create', '--internal', '--ipv4=false', '--ipv6', '--label', label, p.id)
   docker('volume', 'create', '--label', label, p.id)
   docker('create', '--label', label, '--name', p.id, '--network', p.id, '-v', p.id + ':/data', image, 'true')
-  return p
 }
 
 function checkDockerCleanup(p) {
@@ -1129,4 +1471,55 @@ else console.log('ok')
   assert(splitCalls.every(args => args.includes('--log-format') && args.includes('json')))
 
   spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'down', p.id], { cwd: elsewhere, env: rexEnv })
+})
+
+test('down without the marker stops the units and Docker resources but keeps the unowned directory', t => {
+  if (spawnSync('docker', ['info'], { stdio: 'ignore' }).status !== 0) {
+    return t.skip('Docker CLI or daemon unavailable')
+  }
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  fakeSsh(p)
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\n')
+  p.write('.stack.toml', '[targets.win]\nkind = "ssh"\nhost = "win"\ntunnel-port = 18080\n')
+  p.ok('up', p.id, '--yes', '--target', 'win')
+  addDockerResources(t, p)
+  assert(p.active('tunnel'))
+  rmSync(p.dir + '/.stack')
+  try {
+    assert.equal(p.fails('down', p.id), `stack: Stopped the units and removed the Docker resources of ${p.id}, ` +
+      `but kept ${p.dir} because it has no .stack marker. Check it and remove it\n`)
+    assert(!p.active('tunnel'))
+    assert(!p.active('server'))
+    for (const kind of ['container', 'network', 'volume']) {
+      assert.equal(docker(kind, 'ls', kind === 'container' ? '-aq' : '-q', '--filter', 'label=stack.id=' + p.id), '')
+    }
+    assert(existsSync(p.dir + '/url'))
+    assert(existsSync(p.dir + '/ready'))
+  } finally {
+    rmSync(p.dir, { recursive: true, force: true })
+  }
+})
+
+test('down without the marker reports a failed unit stop before the kept directory', t => {
+  const p = project(t)
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve:\n\tnode app.cjs serve\nsmoke:\n\ttrue\n')
+  p.ok('up', p.id, '--yes')
+  rmSync(p.dir + '/.stack')
+  fakeTool(p, 'systemctl', `[ "$2" = stop ] && exit 1
+PATH=\${PATH#*:} exec systemctl "$@"
+`)
+  try {
+    assert.equal(p.fails('down', p.id),
+      `stack: systemctl --user failed\nKept ${p.dir} because it has no .stack marker. Check it and remove it\n`)
+    assert(p.active('server'))
+    assert(existsSync(p.dir + '/url'))
+  } finally {
+    rmSync(p.cwd + '/systemctl')
+    p.env.PATH = p.env.PATH.slice(p.cwd.length + 1)
+    assert.match(p.fails('down', p.id), /^stack: Stopped the units and removed the Docker resources/)
+    rmSync(p.dir, { recursive: true, force: true })
+  }
+  assert(!p.active('server'))
 })

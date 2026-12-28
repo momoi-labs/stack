@@ -10,11 +10,13 @@ import { createInterface } from 'node:readline/promises'
 import { StringDecoder } from 'node:string_decoder'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parse } from 'smol-toml'
+import { parseTarget } from './targets'
 
 export const roles = ['serve', 'login', 'smoke', 'build', 'cli', 'down'] as const
 export type Role = typeof roles[number]
+export type Label = Role | 'target-smoke' | 'target-down'
 export type Tasks = Partial<Record<Role, string>>
-export type Flags = Tasks & { 'url-timeout'?: string }
+export type Flags = Tasks & { 'url-timeout'?: string, target?: string }
 export const optionalRoles = new Set<Role>(['build', 'cli', 'down'])
 const config = '.stack.toml'
 const trustError = 'Untrusted mise.toml, run mise trust'
@@ -61,7 +63,7 @@ function makeTasks(files: string[]): string[] {
   return [...targets]
 }
 
-export function discover(flags: Flags) {
+export function discover(flags: Flags, headless = false) {
   const files = readdirSync('.')
   const runners = { just: justTasks(files), mise: miseTasks(files), make: makeTasks(files) }
   const list = Object.entries(runners).map(([runner, tasks]) =>
@@ -79,20 +81,26 @@ export function discover(flags: Flags) {
     throw new Error('url-timeout must be a positive number of seconds')
   }
   const tasks: Tasks = {}
-  const errors = []
-  for (const role of roles) {
-    const mapping = flags[role] ?? saved[role]
-    if (mapping === undefined && optionalRoles.has(role)) continue
+  const errors: string[] = []
+  const find = (role: string, mapping: unknown, hint: string) => {
     const matches = Object.entries(runners).flatMap(([runner, names]) =>
       names.filter(name => mapping === undefined ? name === role : runner + ':' + name === mapping)
         .map(name => runner + ':' + name))
-    if (matches.length === 1) tasks[role] = matches[0]
-    else if (matches.length > 1) errors.push(`Ambiguous ${role}: ${matches.join(', ')}. Use --${role} runner:task`)
-    else errors.push(`Missing ${role}. Use --${role} runner:task`)
+    if (matches.length === 1) return matches[0]
+    if (matches.length > 1) errors.push(`Ambiguous ${role}: ${matches.join(', ')}. ${hint}`)
+    else errors.push(`Missing ${role}. ${hint}`)
   }
+  for (const role of roles) {
+    const mapping = flags[role] ?? saved[role]
+    if (mapping === undefined && (optionalRoles.has(role) || (headless && role === 'login'))) continue
+    tasks[role] = find(role, mapping, `Use --${role} runner:task`)
+  }
+  const targets = saved.targets as Record<string, unknown> | undefined
+  const target = flags.target === undefined ? undefined : parseTarget(flags.target, targets?.[flags.target],
+    (key, mapping) => mapping === undefined ? undefined : find(key, mapping, `Set ${key} = "runner:task" in .stack.toml`))
   if (errors.length) throw new Error([...errors, list].join('\n'))
   const hasCliTask = Object.values(runners).some(names => names.includes('cli'))
-  return { tasks, list, source, urlTimeout, hasCliTask, mapped: flags.serve !== undefined || saved.serve !== undefined }
+  return { tasks, list, source, urlTimeout, hasCliTask, target, mapped: flags.serve !== undefined || saved.serve !== undefined }
 }
 
 export async function confirmServe(project: ReturnType<typeof discover>) {
@@ -123,13 +131,24 @@ export function command(task: string) {
 }
 
 export class TaskFailure extends Error {
-  constructor(role: Role, task: string, reason: string, readonly log: string) {
+  constructor(role: Label, task: string, reason: string, readonly log: string) {
     super(`${role} (${task}) failed with ${reason}; output: ${log}`)
-    if (role === 'smoke') this.message += ` (read the log before "stack down ${process.env.STACK_ID}" removes it)`
+    if (role.endsWith('smoke')) this.message += ` (read the log before "stack down ${process.env.STACK_ID}" removes it)`
   }
 }
 
-export async function runTask(role: Role, task: string, onLine?: (stream: 'stdout' | 'stderr', line: string) => void) {
+function taskEnv() {
+  const env = { ...process.env }
+  for (const key of ['STACK_TARGET', 'STACK_TARGET_HOST', 'STACK_TARGET_URL', 'STACK_ARTIFACTS']) delete env[key]
+  return env
+}
+
+export async function runTask(
+  role: Label,
+  task: string,
+  env: Record<string, string> = {},
+  onLine?: (stream: 'stdout' | 'stderr', line: string) => void
+) {
   const [runner, ...args] = command(task)
   if (runner === 'mise') checkTrust()
   const dir = process.env.STACK_DIR!
@@ -137,7 +156,7 @@ export async function runTask(role: Role, task: string, onLine?: (stream: 'stdou
   const log = join(dir, role + '.log')
   const tmp = log + '.' + randomUUID()
   const fd = openSync(tmp, 'wx', 0o600)
-  const child = spawn(runner, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+  const child = spawn(runner, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: true, env: { ...taskEnv(), ...env } })
   const streams: [typeof child.stdout, 'stdout' | 'stderr'][] = [[child.stdout, 'stdout'], [child.stderr, 'stderr']]
   const decoders = { stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8') }
   const pending: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' }

@@ -19,6 +19,12 @@ description: Use when the user says "start a stack" or "create and start a stack
 4. Run `stack browser up <id>` or `stack terminal up <id>`. For CI or agent
    runs without a visible window, use `STACK_HEADLESS=1 stack browser up <id>`.
    Both terminal commands require a `cli` mapping at setup.
+   For desktop or other non-browser projects, run `stack up <id>`. It needs
+   no `login` task, Playwright or Chromium. Ignore `Missing login` from
+   `stack tasks` for these projects. `browser up` and `browser attach` refuse
+   such an instance without a saved browser session. To open a browser later,
+   run `stack down <id>` and then `stack browser up <id>`. To test on a VM or remote host,
+   add `--target <name>` for a `[targets.<name>]` entry in `.stack.toml`.
 5. Read the live URL from `stack list` (or `stack ps`, `--json`) or
    `$XDG_RUNTIME_DIR/stack/<id>/url`.
 6. To reopen or focus a window on a ready instance from any directory (for
@@ -38,6 +44,37 @@ description: Use when the user says "start a stack" or "create and start a stack
    server, close the instance's window in `stack-apps` (ending `stack-apps`
    when its last window closes) and erase the instance. Closing a window
    leaves the server running.
+
+## Test on a VM or remote host
+
+Targets reach a VM or another machine over SSH. Never invent a host or a
+tunnel port. Ask the user or read them from their SSH config. Do not probe
+the host with `ssh` yourself. `stack up --target <name>` checks it without
+forwards or shared connections.
+
+```toml
+[targets.windows]
+kind = "ssh"
+host = "tester@windows-vm"
+tunnel-port = 18080
+smoke = "just:windows-smoke"
+artifacts = "out/windows"
+```
+
+With `tunnel-port`, Stack forwards the instance URL to
+`127.0.0.1:<tunnel-port>` on the host through the `stack-<id>-tunnel` user
+unit and stops it on `down`. Pick a port that is free on the host. The
+host's `sshd` must keep `GatewayPorts` at `no` (the default) or
+`clientspecified`. With `GatewayPorts yes`, the forward listens on every
+interface of the host. Stack cannot check this, so ask the user when you are
+unsure. Setup refuses hosts whose SSH config adds `LocalForward`,
+`RemoteForward` or `DynamicForward`. Target `smoke` and `down` tasks run
+locally after the project's task. Only they see `STACK_TARGET`,
+`STACK_ARTIFACTS`, `STACK_TARGET_HOST` and, with a tunnel,
+`STACK_TARGET_URL`. Copy screenshots and reports into `STACK_ARTIFACTS`.
+Inspect `target-smoke.log` and `target-down.log` in `STACK_DIR` on failure.
+If `smoke` or `up` reports a stopped tunnel, run `stack down <id>` and set
+it up again.
 
 ## Inspect logs and diagnose failures
 
