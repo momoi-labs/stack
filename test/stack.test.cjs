@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict')
-const { execFileSync, spawnSync } = require('node:child_process')
+const { execFileSync, spawn, spawnSync } = require('node:child_process')
 const { randomUUID } = require('node:crypto')
-const { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require('node:fs')
+const { appendFileSync, chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs')
 const { basename, join } = require('node:path')
 const { test } = require('node:test')
 
@@ -10,9 +10,12 @@ function project(t) {
   const id = 'stack-project-' + randomUUID()
   const dir = join(process.env.XDG_RUNTIME_DIR, 'stack', id)
   const env = { ...process.env, STACK_HEADLESS: '1', TMPDIR: cwd,
+    STACK_CONFIG: cwd + '/user-config.toml',
     MISE_STATE_DIR: cwd + '/state', MISE_CONFIG_DIR: cwd + '/config',
     MISE_CACHE_DIR: cwd + '/cache', MISE_DATA_DIR: cwd + '/data' }
   delete env.MISE_TRUSTED_CONFIG_PATHS
+  delete env.STACK_REX
+  delete env.STACK_LOG_FORMAT
   const write = (file, text) => writeFileSync(join(cwd, file), text)
   const run = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], { cwd, env, encoding: 'utf8' })
   function ok(...args) {
@@ -46,8 +49,22 @@ test('prints usage on stdout for both help flags outside a project', t => {
     for (const role of ['serve', 'login', 'smoke', 'build', 'cli', 'down']) {
       assert(help.includes(`--${role} runner:task`))
     }
+    assert.match(help, /open <id>/)
+    assert.match(help, /list \| ps\b/)
+    assert.match(help, /logs \[-f\|--rex\] <id>/)
     assert.match(help, /--yes\b/)
     assert.match(help, /--url-timeout <seconds>/)
+    assert.match(help, /--json\b/)
+    assert.match(help, /-f, --follow\b/)
+    assert.match(help, /-n, --lines <count>/)
+    assert.match(help, /--bootstrap\b/)
+    assert.match(help, /--commands\b/)
+    assert.match(help, /--log-format <pretty\|json>/)
+    assert.match(help, /--rex\b/)
+    assert.match(help, /--no-rex\b/)
+    assert.match(help, /config\.toml/)
+    assert.match(help, /--role <role>/)
+    assert.match(help, /--journal\b/)
   }
 })
 
@@ -305,4 +322,811 @@ PATH=\${PATH#*:} exec docker "$@"
   p.env.PATH = p.cwd + ':' + p.env.PATH
   checkDockerCleanup(p)
   assert(!existsSync(p.cwd + '/docker'))
+})
+
+test('list, ps, and down work from any directory outside a project checkout', t => {
+  const { formatInstances } = require('../dist/instance')
+  assert.equal(formatInstances([]), 'No stack instances')
+
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+  const runElsewhere = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env: p.env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', '.PHONY: serve login smoke down\nserve login smoke down:\n\t@node app.cjs $@\n')
+  p.write('.stack.toml', 'down = "make:down"\n')
+  p.ok('browser', 'up', p.id, '--yes')
+
+  const url = readFileSync(p.dir + '/url', 'utf8').trim()
+  const listResult = runElsewhere('list')
+  assert.equal(listResult.status, 0, listResult.stderr)
+  assert.match(listResult.stdout, /^ID\s+STATUS\s+UNITS\s+URL\s+PROJECT$/m)
+  const row = listResult.stdout.split('\n').find(line => line.startsWith(p.id + ' '))
+  assert(row, `expected row for ${p.id} in:\n${listResult.stdout}`)
+  assert(row.includes('running'))
+  assert(row.includes('server,browser'))
+  assert(row.includes(url))
+  assert(row.includes(p.cwd))
+
+  const psJson = runElsewhere('ps', '--json')
+  assert.equal(psJson.status, 0, psJson.stderr)
+  const items = JSON.parse(psJson.stdout)
+  const entry = items.find(item => item.id === p.id)
+  assert.deepEqual(entry, {
+    id: p.id,
+    status: 'running',
+    units: { server: 'active', browser: 'active' },
+    url,
+    root: p.cwd,
+    dir: p.dir
+  })
+
+  const downResult = runElsewhere('down', p.id)
+  assert.equal(downResult.status, 0, downResult.stderr)
+  assert(!p.active('server'))
+  assert(!p.active('browser'))
+  assert(!existsSync(p.dir))
+  assert.equal(readFileSync(p.cwd + '/called', 'utf8'), 'serve\nlogin\ndown\n')
+
+  const afterList = JSON.parse(runElsewhere('list', '--json').stdout)
+  assert(!afterList.some(item => item.id === p.id))
+})
+
+test('list reports failed instances and down still cleans up after checkout removal', t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+  const runElsewhere = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env: p.env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', 'serve:\n\t@node app.cjs serve\nlogin:\n\t@echo login-boom >&2; exit 1\nsmoke:\n\t@true\n')
+  p.fails('browser', 'up', p.id, '--yes')
+
+  const failedList = JSON.parse(runElsewhere('list', '--json').stdout)
+  const failedEntry = failedList.find(item => item.id === p.id)
+  assert.equal(failedEntry.status, 'failed')
+  assert.equal(failedEntry.root, p.cwd)
+  assert.deepEqual(failedEntry.units, {})
+
+  const roleLog = runElsewhere('logs', '--role', 'login', p.id)
+  assert.equal(roleLog.status, 0, roleLog.stderr)
+  assert.match(roleLog.stdout, /login-boom/)
+
+  rmSync(p.cwd, { recursive: true, force: true })
+  const downResult = runElsewhere('down', p.id)
+  assert.equal(downResult.status, 0, downResult.stderr)
+  assert(!existsSync(p.dir))
+})
+
+test('logs captures private server output without journal leaks, supports follow, custom logs, selectors, and journal fallback', async t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+  const runElsewhere = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env: p.env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('server.cjs', `
+    const { readFileSync } = require('node:fs')
+    require('./app.cjs')
+    setTimeout(() => {
+      const secret = readFileSync(process.env.STACK_DIR + '/password', 'utf8')
+      console.log('boot-line-1')
+      console.error('boot-line-2 ' + secret)
+    }, 50)
+  `)
+  p.write('Makefile', '.PHONY: serve login smoke fail\nserve:\n\t@node server.cjs serve\nlogin smoke:\n\t@node app.cjs $@\nfail:\n\t@echo smoke-failed >&2; exit 1\n')
+  p.ok('browser', 'up', p.id, '--yes')
+
+  assert.equal(statSync(p.dir + '/server.log').mode & 0o777, 0o600)
+  assert.equal(statSync(p.dir + '/browser.log').mode & 0o777, 0o600)
+  assert.match(p.ok('smoke', p.id), /journal secret matches: 0\nargv secret matches: 0\nsmoke passed/)
+
+  const secret = readFileSync(p.dir + '/password', 'utf8')
+  const serverLogs = runElsewhere('logs', p.id)
+  assert.equal(serverLogs.status, 0, serverLogs.stderr)
+  assert.match(serverLogs.stdout, /boot-line-1/)
+  assert(serverLogs.stdout.includes('boot-line-2 ' + secret))
+
+  const tailed = runElsewhere('logs', '-n', '1', p.id)
+  assert.equal(tailed.status, 0, tailed.stderr)
+  assert.equal(tailed.stdout.trim(), 'boot-line-2 ' + secret)
+
+  const roleServe = runElsewhere('logs', '--role', 'serve', '-n', '1', p.id)
+  assert.equal(roleServe.status, 0, roleServe.stderr)
+  assert.equal(roleServe.stdout.trim(), 'boot-line-2 ' + secret)
+
+  const journalLogs = runElsewhere('logs', '--journal', p.id)
+  assert.equal(journalLogs.status, 0, journalLogs.stderr)
+  assert(!journalLogs.stdout.includes(secret))
+  assert.match(journalLogs.stdout, /Started .*stack-/)
+
+  const browserLogs = runElsewhere('logs', '--browser', p.id)
+  assert.equal(browserLogs.status, 0, browserLogs.stderr)
+
+  p.fails('smoke', p.id, '--smoke', 'make:fail')
+  const smokeLog = runElsewhere('logs', '--role', 'smoke', p.id)
+  assert.equal(smokeLog.status, 0, smokeLog.stderr)
+  assert.match(smokeLog.stdout, /smoke-failed/)
+
+  const follower = spawn(process.execPath, [join(__dirname, '../dist/cli.js'), 'logs', '-f', '-n', '0', p.id], {
+    cwd: elsewhere, env: p.env, stdio: ['ignore', 'pipe', 'pipe']
+  })
+  let followedOut = ''
+  let followedErr = ''
+  follower.stdout.on('data', chunk => { followedOut += chunk })
+  follower.stderr.on('data', chunk => { followedErr += chunk })
+  await new Promise(resolve => setTimeout(resolve, 250))
+  appendFileSync(p.dir + '/server.log', 'live-followed-line\n')
+  const exit = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      follower.kill('SIGKILL')
+      reject(new Error('Timed out waiting for followed log line'))
+    }, 5000)
+    follower.stdout.on('data', () => {
+      if (followedOut.includes('live-followed-line')) follower.kill('SIGTERM')
+    })
+    follower.on('exit', (code, signal) => {
+      clearTimeout(timer)
+      resolve({ code, signal })
+    })
+  })
+  assert.equal(exit.code, 0)
+  assert.equal(followedErr, '')
+  assert.match(followedOut, /live-followed-line/)
+
+  writeFileSync(p.dir + '/genko.log', 'genko-app-line\n', { mode: 0o600 })
+  writeFileSync(elsewhere + '/outside.log', 'secret-outside\n')
+  symlinkSync(elsewhere + '/outside.log', p.dir + '/evil.log')
+  const bothLogs = runElsewhere('logs', p.id)
+  assert.equal(bothLogs.status, 0, bothLogs.stderr)
+  assert.match(bothLogs.stdout, /==> server\.log <==/)
+  assert.match(bothLogs.stdout, /==> genko\.log <==/)
+  assert.match(bothLogs.stdout, /genko-app-line/)
+  assert(!bothLogs.stdout.includes('secret-outside'))
+
+  writeFileSync(p.dir + '/server.log', '', { mode: 0o600 })
+  const customOnly = runElsewhere('logs', p.id)
+  assert.equal(customOnly.status, 0, customOnly.stderr)
+  assert.equal(customOnly.stdout, 'genko-app-line\n')
+
+  unlinkSync(p.dir + '/server.log')
+  unlinkSync(p.dir + '/genko.log')
+  const fallback = runElsewhere('logs', p.id)
+  assert.equal(fallback.status, 0, fallback.stderr)
+  assert.match(fallback.stdout, /Started .*stack-/)
+
+  assert.match(runElsewhere('logs', 'no-such-stack-xyz').stderr, /Instance not found/)
+  assert.match(runElsewhere('logs', '--role', 'bogus', p.id).stderr, /Invalid role/)
+  assert.match(runElsewhere('logs', '--role', 'build', p.id).stderr, /No build log/)
+  assert.match(runElsewhere('logs', '--browser', '--terminal', p.id).stderr, /Choose only one/)
+  assert.match(runElsewhere('logs', '--journal', '--role', 'smoke', p.id).stderr, /Cannot combine --journal/)
+  assert.match(runElsewhere('logs', '--journal', '--bootstrap', p.id).stderr, /Cannot combine --journal/)
+  assert.match(runElsewhere('logs', '--rex', '--browser', p.id).stderr, /Cannot combine --rex/)
+  assert.match(runElsewhere('logs', '--rex', '--journal', p.id).stderr, /Cannot combine --rex/)
+  assert.match(runElsewhere('logs', '--log-format', 'yaml', p.id).stderr, /must be "pretty" or "json"/)
+  assert.match(runElsewhere('logs', '--lines=-5', p.id).stderr, /non-negative integer/)
+  assert.match(runElsewhere('logs', '-n', 'abc', p.id).stderr, /non-negative integer/)
+})
+
+test('open and browser attach reopen a closed browser from any directory and record structured bootstrap logs', t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+  const runElsewhere = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env: p.env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('server.cjs', `
+    console.log(JSON.stringify({
+      timestamp: '2026-12-28T06:00:00.000Z',
+      level: 'INFO',
+      target: 'demo::seed',
+      message: 'database seeded',
+      'service.name': 'demo',
+      'demo.rows': 3
+    }))
+    require('./app.cjs')
+  `)
+  p.write('Makefile', '.PHONY: build serve login smoke\nbuild:\n\t@echo build-step-ok\nserve:\n\t@node server.cjs serve\nlogin smoke:\n\t@node app.cjs $@\n')
+  p.write('.stack.toml', 'build = "make:build"\n')
+  p.ok('browser', 'up', p.id, '--yes')
+
+  assert.equal(statSync(p.dir + '/bootstrap.log').mode & 0o777, 0o600)
+  const bootstrapPretty = runElsewhere('logs', '--bootstrap', p.id)
+  assert.equal(bootstrapPretty.status, 0, bootstrapPretty.stderr)
+  assert.match(bootstrapPretty.stdout, /INFO bootstrap: setup started/)
+  assert.match(bootstrapPretty.stdout, /INFO build: make:build/)
+  assert.match(bootstrapPretty.stdout, /^\| build-step-ok$/m)
+  assert.match(bootstrapPretty.stdout, /INFO seed: database seeded demo\.rows=3/)
+  assert.match(bootstrapPretty.stdout, /INFO server: ready http:\/\//)
+  assert.match(bootstrapPretty.stdout, /INFO login: completed/)
+  assert.match(bootstrapPretty.stdout, /INFO bootstrap: setup ready http:\/\//)
+  assert.match(bootstrapPretty.stdout, /INFO browser: ready/)
+
+  const bootstrapJson = runElsewhere('logs', '--bootstrap', '--log-format', 'json', p.id)
+  assert.equal(bootstrapJson.status, 0, bootstrapJson.stderr)
+  const events = bootstrapJson.stdout.trim().split('\n').map(line => JSON.parse(line))
+  assert(events.length >= 6)
+  for (const event of events) {
+    assert.equal(typeof event.timestamp, 'string')
+    assert.equal(typeof event.level, 'string')
+    assert.equal(typeof event.target, 'string')
+    assert.equal(typeof event.message, 'string')
+    assert.equal(typeof event['service.name'], 'string')
+  }
+  assert(events.some(event => event.target === 'demo::seed' && event.message === 'database seeded' && event['demo.rows'] === 3))
+  assert(events.some(event => event.target === 'stack::bootstrap' && event.message === 'setup ready' && typeof event.duration_ms === 'number'))
+
+  const appPretty = runElsewhere('logs', p.id)
+  assert.equal(appPretty.status, 0, appPretty.stderr)
+  assert.match(appPretty.stdout, /\d{2}:\d{2}:\d{2} INFO seed: database seeded demo\.rows=3/)
+  assert(!appPretty.stdout.includes('build-step-ok'))
+
+  const appJson = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'logs', p.id], {
+    cwd: elsewhere, env: { ...p.env, STACK_LOG_FORMAT: 'json' }, encoding: 'utf8'
+  })
+  assert.equal(appJson.status, 0, appJson.stderr)
+  const appEvents = appJson.stdout.trim().split('\n').map(line => JSON.parse(line))
+  assert(appEvents.some(event => event.target === 'demo::seed' && event.message === 'database seeded'))
+
+  const cmdOut = runElsewhere('logs', '--commands', p.id)
+  assert.equal(cmdOut.status, 0, cmdOut.stderr)
+  assert.match(cmdOut.stdout, new RegExp(`stack open ${p.id}`))
+  assert.match(cmdOut.stdout, new RegExp(`stack browser attach ${p.id}`))
+  assert.match(cmdOut.stdout, new RegExp(`stack down ${p.id}`))
+
+  execFileSync('systemctl', ['--user', 'stop', `stack-${p.id}-browser.service`])
+  assert(p.active('server'))
+  assert(!p.active('browser'))
+
+  const reopened = runElsewhere('open', p.id)
+  assert.equal(reopened.status, 0, reopened.stderr)
+  assert.match(reopened.stdout, new RegExp(`browser ready ${p.id}`))
+  assert.equal(readFileSync(p.dir + '/visible', 'utf8').trim(), 'headless')
+  assert(p.active('browser'))
+
+  const attached = runElsewhere('browser', 'attach', p.id)
+  assert.equal(attached.status, 0, attached.stderr)
+  assert.match(attached.stdout, new RegExp(`browser already running ${p.id}`))
+
+  assert.match(runElsewhere('open', 'no-such-stack-xyz').stderr, /Instance not ready/)
+
+  unlinkSync(p.dir + '/bootstrap.log')
+  const bootstrapFallback = runElsewhere('logs', '--bootstrap', p.id)
+  assert.equal(bootstrapFallback.status, 0, bootstrapFallback.stderr)
+  assert.match(bootstrapFallback.stdout, /Started .*stack-/)
+})
+
+test('logs --rex manages per-instance windows in shared stack-apps session with 3 panes', t => {
+  const p1 = project(t)
+  const p2 = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+
+  for (const p of [p1, p2]) {
+    copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+    p.write('Makefile', '.PHONY: serve login smoke\nserve login smoke:\n\t@node app.cjs $@\n')
+    p.ok('browser', 'up', p.id, '--yes')
+  }
+
+  const callsFile = join(elsewhere, 'rex-calls.jsonl')
+  const stateFile = join(elsewhere, 'rex-state.json')
+  writeFileSync(stateFile, JSON.stringify({ seq: 0, sessions: [] }))
+  writeFileSync(join(elsewhere, 'rex'), `#!/usr/bin/env node
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify({
+  args,
+  rexEnv: Object.keys(process.env).filter(k => k.startsWith('REX_'))
+}) + '\\n')
+const state = JSON.parse(readFileSync(${JSON.stringify(stateFile)}, 'utf8'))
+const save = () => writeFileSync(${JSON.stringify(stateFile)}, JSON.stringify(state))
+if (args[0] === 'ls') {
+  console.log(JSON.stringify({ sessions: state.sessions.map(s => ({ session_id: s.session_id, label: s.label })) }))
+} else if (args[0] === 'new') {
+  state.seq += 1
+  const sid = 'session:fake-' + state.seq
+  const wid = 'window:fake-' + state.seq
+  const bid = 'block:fake-' + state.seq
+  const winLabel = args[args.indexOf('--window') + 1]
+  state.sessions.push({ session_id: sid, label: args[1], windows: [{ window_id: wid, label: winLabel }] })
+  save()
+  console.log(JSON.stringify({ session_id: sid, initial_windows: [{ window_id: wid, block_ids: [bid] }] }))
+} else if (args[0] === 'window' && args[1] === 'ls') {
+  const sid = args[args.indexOf('-s') + 1]
+  const s = state.sessions.find(x => x.session_id === sid)
+  console.log(JSON.stringify({ session_id: sid, windows: s ? s.windows : [] }))
+} else if (args[0] === 'window' && args[1] === 'new') {
+  state.seq += 1
+  const sid = args[args.indexOf('-s') + 1]
+  const label = args[args.indexOf('-s') + 2]
+  const wid = 'window:fake-' + state.seq
+  const bid = 'block:fake-' + state.seq
+  const s = state.sessions.find(x => x.session_id === sid)
+  s.windows.push({ window_id: wid, label })
+  save()
+  console.log(JSON.stringify({ window_id: wid, block_ids: [bid] }))
+} else if (args[0] === 'window' && args[1] === 'close') {
+  const sid = args[args.indexOf('-s') + 1]
+  const wid = args[args.indexOf('-s') + 2]
+  const s = state.sessions.find(x => x.session_id === sid)
+  if (s) s.windows = s.windows.filter(w => w.window_id !== wid)
+  save()
+} else if (args[0] === 'window' && args[1] === 'focus') {
+  console.log('ok')
+} else if (args[0] === 'block' && args[1] === 'rename') {
+  console.log('ok')
+} else if (args[0] === 'split') {
+  state.seq += 1
+  console.log(JSON.stringify({ block_ids: ['block:fake-' + state.seq] }))
+} else if (args[0] === 'kill') {
+  state.sessions = state.sessions.filter(s => s.session_id !== args[1] && s.label !== args[1])
+  save()
+}
+`, { mode: 0o700 })
+
+  const rexEnv = {
+    ...p1.env,
+    PATH: elsewhere + ':' + p1.env.PATH,
+    REX_SERVER: 'remote-should-be-cleared',
+    REX_SESSION: 'session:remote'
+  }
+  const runRexCmd = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env: rexEnv, encoding: 'utf8'
+  })
+
+  const first = runRexCmd('logs', '--rex', '--log-format', 'json', '-n', '25', p1.id)
+  assert.equal(first.status, 0, first.stderr)
+  assert.match(first.stdout, new RegExp(`rex session ready: stack-apps / ${p1.id}`))
+  assert.match(first.stdout, /panes: commands \(top-left\) \| bootstrap \(bottom-left\) \| app \(right\)/)
+  assert.match(first.stdout, /open in rexy: rexy --session session:fake-1/)
+  assert.match(first.stdout, new RegExp(`reopen browser: stack open ${p1.id}`))
+
+  const second = runRexCmd('logs', '--rex', p1.id)
+  assert.equal(second.status, 0, second.stderr)
+  assert.match(second.stdout, new RegExp(`rex window already open: stack-apps / ${p1.id}`))
+
+  const other = runRexCmd('logs', '--rex', p2.id)
+  assert.equal(other.status, 0, other.stderr)
+  assert.match(other.stdout, new RegExp(`rex session ready: stack-apps / ${p2.id} \\(session:fake-1,`))
+
+  assert.equal(runRexCmd('down', p1.id).status, 0)
+  const midState = JSON.parse(readFileSync(stateFile, 'utf8'))
+  assert.equal(midState.sessions.length, 1)
+  assert.equal(midState.sessions[0].windows.length, 1)
+  assert.equal(midState.sessions[0].windows[0].label, p2.id)
+
+  assert.equal(runRexCmd('down', p2.id).status, 0)
+  const endState = JSON.parse(readFileSync(stateFile, 'utf8'))
+  assert.equal(endState.sessions.length, 0)
+
+  const calls = readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  for (const call of calls) assert.deepEqual(call.rexEnv, [])
+  const newCall = calls.find(c => c.args[0] === 'new')
+  assert.equal(newCall.args[1], 'stack-apps')
+  assert.equal(newCall.args[newCall.args.indexOf('--window') + 1], p1.id)
+  assert(newCall.args.includes('--commands'))
+
+  const splitsForFirst = calls.filter(c => c.args[0] === 'split' && c.args.includes('window:fake-1'))
+  assert.equal(splitsForFirst.length, 2)
+  assert(splitsForFirst[0].args.includes('--split=right') && splitsForFirst[0].args.includes('app') && splitsForFirst[0].args.includes('--focus=false'))
+  assert(splitsForFirst[0].args.includes('--log-format') && splitsForFirst[0].args.includes('json'))
+  assert(splitsForFirst[1].args.includes('--split=below') && splitsForFirst[1].args.includes('80') && splitsForFirst[1].args.includes('bootstrap') && splitsForFirst[1].args.includes('--focus=false'))
+  assert(splitsForFirst[1].args.includes('--log-format') && splitsForFirst[1].args.includes('json'))
+})
+
+test('logs --rex works end-to-end against local rex server including interactive d+y stop', async t => {
+  const probe = spawnSync('rex', ['ls', '--json'], { encoding: 'utf8' })
+  if (probe.status !== 0) return t.skip('local rex server unavailable')
+
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => {
+    if (existsSync(p.dir)) spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'down', p.id], { cwd: elsewhere, env: p.env })
+    rmSync(elsewhere, { recursive: true, force: true })
+  })
+  const runElsewhere = (...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env: p.env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', '.PHONY: serve login smoke\nserve login smoke:\n\t@node app.cjs $@\n')
+  p.ok('browser', 'up', p.id, '--yes')
+
+  const outsideTarget = join(elsewhere, 'outside-marker.txt')
+  writeFileSync(outsideTarget, 'untouched')
+  symlinkSync(outsideTarget, p.dir + '/rex.json')
+
+  const opened = runElsewhere('logs', '--rex', p.id)
+  assert.equal(opened.status, 0, opened.stderr)
+  assert.match(opened.stdout, new RegExp(`rex session ready: stack-apps / ${p.id}`))
+  assert.equal(readFileSync(outsideTarget, 'utf8'), 'untouched')
+  assert.equal(statSync(p.dir + '/rex.json').mode & 0o777, 0o600)
+
+  const rexMeta = JSON.parse(readFileSync(p.dir + '/rex.json', 'utf8'))
+  const blocks = JSON.parse(execFileSync('rex', ['block', 'ls', '-s', rexMeta.sessionId, '-w', rexMeta.windowId, '--json'], { encoding: 'utf8' })).blocks
+  assert.deepEqual(blocks.map(block => block.label).sort(), ['app', 'bootstrap', 'commands'])
+  const commandsBlock = blocks.find(block => block.label === 'commands')
+  const winInfo = JSON.parse(execFileSync('rex', ['window', 'ls', '-s', rexMeta.sessionId, '--json'], { encoding: 'utf8' }))
+  const win = (winInfo.windows ?? []).find(w => w.window_id === rexMeta.windowId)
+  assert.equal(win.focused_block_id, commandsBlock.block_id)
+
+  const reused = runElsewhere('logs', '--rex', p.id)
+  assert.equal(reused.status, 0, reused.stderr)
+  assert.match(reused.stdout, new RegExp(`rex window already open: stack-apps / ${p.id}`))
+
+  await new Promise(resolve => setTimeout(resolve, 400))
+  execFileSync('rex', ['send', '-s', rexMeta.sessionId, '-w', rexMeta.windowId, '-b', 'commands', 'd'])
+  await new Promise(resolve => setTimeout(resolve, 200))
+  execFileSync('rex', ['send', '-s', rexMeta.sessionId, '-w', rexMeta.windowId, '-b', 'commands', 'y'])
+
+  const rexWindowOpen = () => {
+    const listed = spawnSync('rex', ['ls', '--json'], { encoding: 'utf8' })
+    if (listed.status !== 0) return false
+    const sessions = JSON.parse(listed.stdout).sessions ?? []
+    const stackApps = sessions.find(session => session.label === 'stack-apps')
+    if (!stackApps) return false
+    const winListed = spawnSync('rex', ['window', 'ls', '-s', stackApps.session_id, '--json'], { encoding: 'utf8' })
+    if (winListed.status !== 0) return false
+    const windows = JSON.parse(winListed.stdout).windows ?? []
+    return windows.some(window => window.window_id === rexMeta.windowId)
+  }
+
+  const deadline = Date.now() + 8000
+  while (Date.now() < deadline && (p.active('server') || p.active('browser') || existsSync(p.dir) || rexWindowOpen())) {
+    await new Promise(resolve => setTimeout(resolve, 150))
+  }
+  assert(!p.active('server'))
+  assert(!p.active('browser'))
+  assert(!existsSync(p.dir))
+  assert(!rexWindowOpen())
+})
+
+test('logs -f discovers new custom logs dynamically and handles EPIPE cleanly on large logs', async t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', '.PHONY: serve login smoke\nserve login smoke:\n\t@node app.cjs $@\n')
+  p.ok('browser', 'up', p.id, '--yes')
+  writeFileSync(p.dir + '/server.log', '', { mode: 0o600 })
+
+  const follower = spawn(process.execPath, [join(__dirname, '../dist/cli.js'), 'logs', '-f', p.id], {
+    cwd: elsewhere, env: p.env, stdio: ['ignore', 'pipe', 'pipe']
+  })
+  let out = ''
+  let err = ''
+  follower.stdout.on('data', chunk => { out += chunk })
+  follower.stderr.on('data', chunk => { err += chunk })
+  await new Promise(resolve => setTimeout(resolve, 250))
+  writeFileSync(p.dir + '/genko.log', 'late-custom-line\n', { mode: 0o600 })
+  await new Promise(resolve => setTimeout(resolve, 250))
+  appendFileSync(p.dir + '/server.log', 'late-server-line\n')
+
+  const exit = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      follower.kill('SIGKILL')
+      reject(new Error('Timed out waiting for dynamic logs: ' + out))
+    }, 5000)
+    const check = () => {
+      if (out.includes('late-custom-line') && out.includes('late-server-line')) follower.kill('SIGTERM')
+    }
+    follower.stdout.on('data', check)
+    check()
+    follower.on('close', code => {
+      clearTimeout(timer)
+      resolve(code)
+    })
+  })
+  assert.equal(exit, 0)
+  assert.equal(err, '')
+  assert.match(out, /late-custom-line/)
+  assert.match(out, /late-server-line/)
+
+  unlinkSync(p.dir + '/genko.log')
+  writeFileSync(p.dir + '/server.log', 'old-partial-without-newline', { mode: 0o600 })
+  const zeroFollower = spawn(process.execPath, [join(__dirname, '../dist/cli.js'), 'logs', '-f', '-n', '0', p.id], {
+    cwd: elsewhere, env: p.env, stdio: ['ignore', 'pipe', 'pipe']
+  })
+  let zeroOut = ''
+  zeroFollower.stdout.on('data', chunk => { zeroOut += chunk })
+  await new Promise(resolve => setTimeout(resolve, 250))
+  appendFileSync(p.dir + '/server.log', 'fresh-after-zero\n')
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { zeroFollower.kill('SIGKILL'); reject(new Error('timeout')) }, 4000)
+    const check = () => { if (zeroOut.includes('fresh-after-zero')) zeroFollower.kill('SIGTERM') }
+    zeroFollower.stdout.on('data', check)
+    check()
+    zeroFollower.on('close', () => { clearTimeout(timer); resolve() })
+  })
+  assert.equal(zeroOut, 'fresh-after-zero\n')
+
+  writeFileSync(p.dir + '/server.log', 'first-line\npartial-start', { mode: 0o600 })
+  const oneFollower = spawn(process.execPath, [join(__dirname, '../dist/cli.js'), 'logs', '-f', '-n', '1', p.id], {
+    cwd: elsewhere, env: p.env, stdio: ['ignore', 'pipe', 'pipe']
+  })
+  let oneOut = ''
+  oneFollower.stdout.on('data', chunk => { oneOut += chunk })
+  await new Promise(resolve => setTimeout(resolve, 250))
+  appendFileSync(p.dir + '/server.log', '-partial-end\n')
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { oneFollower.kill('SIGKILL'); reject(new Error('timeout: ' + oneOut)) }, 4000)
+    const check = () => { if (oneOut.includes('partial-start-partial-end')) oneFollower.kill('SIGTERM') }
+    oneFollower.stdout.on('data', check)
+    check()
+    oneFollower.on('close', () => { clearTimeout(timer); resolve() })
+  })
+  assert.equal(oneOut, 'partial-start-partial-end\n')
+
+  writeFileSync(p.dir + '/server.log', Array.from({ length: 50000 }, (_, i) => `line-${i}`).join('\n') + '\n', { mode: 0o600 })
+  const piped = spawnSync('/bin/bash', ['-o', 'pipefail', '-c', `"$1" "$2" logs "$3" | (sleep 0.05; head -n 1)`, '_', process.execPath, join(__dirname, '../dist/cli.js'), p.id], {
+    cwd: elsewhere, env: p.env, encoding: 'utf8'
+  })
+  assert.equal(piped.status, 0, piped.stderr)
+  assert.equal(piped.stderr, '')
+  assert.equal(piped.stdout.trim(), 'line-0')
+})
+
+test('list distinguishes starting during build from stopped when server dies, terminal attach uses project root, and down verifies Rex ownership', async t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+  const runElsewhere = (env, ...args) => spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), ...args], {
+    cwd: elsewhere, env, encoding: 'utf8'
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', '.PHONY: build serve login cli smoke\nbuild:\n\t@sleep 1.2\nserve login cli smoke:\n\t@node app.cjs $@\n')
+  p.write('.stack.toml', 'build = "make:build"\ncli = "make:cli"\n')
+
+  const upProc = spawn(process.execPath, [join(__dirname, '../dist/cli.js'), 'browser', 'up', p.id, '--yes'], {
+    cwd: p.cwd, env: p.env, stdio: 'pipe'
+  })
+  let sawStarting = false
+  const deadline = Date.now() + 3000
+  while (Date.now() < deadline) {
+    const listed = JSON.parse(runElsewhere(p.env, 'list', '--json').stdout)
+    const entry = listed.find(item => item.id === p.id)
+    if (entry && entry.status === 'starting' && Object.keys(entry.units).length === 0) {
+      sawStarting = true
+      break
+    }
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
+  const [upCode] = await new Promise(resolve => upProc.on('close', (...args) => resolve(args)))
+  assert.equal(upCode, 0)
+  assert(sawStarting, 'expected status=starting while build runs before server starts')
+
+  const ghosttyPwdFile = join(elsewhere, 'ghostty-pwd.txt')
+  writeFileSync(join(elsewhere, 'ghostty'), `#!/bin/sh
+pwd > ${JSON.stringify(ghosttyPwdFile)}
+touch "$HOME/cli.ready"
+sleep 30
+`, { mode: 0o700 })
+  const termEnv = { ...p.env, PATH: elsewhere + ':' + p.env.PATH }
+  const attached = runElsewhere(termEnv, 'terminal', 'attach', p.id)
+  assert.equal(attached.status, 0, attached.stderr)
+  assert.equal(readFileSync(ghosttyPwdFile, 'utf8').trim(), p.cwd)
+
+  execFileSync('systemctl', ['--user', 'stop', `stack-${p.id}-server.service`])
+  assert(p.active('browser'))
+  const afterServerDied = JSON.parse(runElsewhere(p.env, 'list', '--json').stdout).find(item => item.id === p.id)
+  assert.equal(afterServerDied.status, 'stopped')
+
+  const rexLog = join(elsewhere, 'rex-tamper.jsonl')
+  writeFileSync(join(elsewhere, 'rex'), `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(rexLog)}, JSON.stringify(args) + '\\n')
+if (args[0] === 'ls') console.log(JSON.stringify({ sessions: [{ session_id: 'session:foreign', label: 'user-work' }] }))
+else if (args[0] === 'window' && args[1] === 'ls') console.log(JSON.stringify({ windows: [{ window_id: 'window:foreign', label: 'editor' }] }))
+`, { mode: 0o700 })
+  writeFileSync(p.dir + '/rex.json', JSON.stringify({ sessionId: 'session:foreign', windowId: 'window:foreign' }), { mode: 0o600 })
+
+  const downRes = runElsewhere(termEnv, 'down', p.id)
+  assert.equal(downRes.status, 0, downRes.stderr)
+  const rexCalls = readFileSync(rexLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert(!rexCalls.some(args => args[0] === 'kill' || (args[0] === 'window' && args[1] === 'close')))
+})
+
+test('instance ID rex does not collide with the shared Rex lock', t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  const rexDir = join(process.env.XDG_RUNTIME_DIR, 'stack', 'rex')
+  if (existsSync(rexDir)) return t.skip('instance ID rex already in use on host')
+  t.after(() => {
+    if (existsSync(rexDir)) spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'down', 'rex'], { cwd: elsewhere, env: p.env })
+    rmSync(elsewhere, { recursive: true, force: true })
+  })
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', '.PHONY: serve login smoke\nserve login smoke:\n\t@node app.cjs $@\n')
+  writeFileSync(join(elsewhere, 'rex'), `#!/usr/bin/env node
+const args = process.argv.slice(2)
+if (args[0] === 'ls') console.log(JSON.stringify({ sessions: [] }))
+else if (args[0] === 'new') console.log(JSON.stringify({ session_id: 'session:rex-id-1', initial_windows: [{ window_id: 'window:rex-id-1', block_ids: ['block:rex-id-1'] }] }))
+else if (args[0] === 'window' && args[1] === 'ls') console.log(JSON.stringify({ windows: [{ window_id: 'window:rex-id-1', label: 'rex' }] }))
+else if (args[0] === 'split') console.log(JSON.stringify({ block_ids: ['block:rex-id-2'] }))
+else console.log('ok')
+`, { mode: 0o700 })
+
+  const env = { ...p.env, PATH: elsewhere + ':' + p.env.PATH }
+  const up = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'browser', 'up', 'rex', '--yes', '--rex'], {
+    cwd: p.cwd, env, encoding: 'utf8'
+  })
+  assert.equal(up.status, 0, up.stderr)
+  assert.match(up.stdout, /rex session ready: stack-apps \/ rex/)
+  const downRes = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'down', 'rex'], {
+    cwd: elsewhere, env, encoding: 'utf8'
+  })
+  assert.equal(downRes.status, 0, downRes.stderr)
+})
+
+test('down keeps rex.json on down-task failure so a retry closes the Rex window', t => {
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', '.PHONY: serve login smoke bad\nserve login smoke:\n\t@node app.cjs $@\nbad:\n\t@exit 1\n')
+  p.write('.stack.toml', 'down = "make:bad"\n')
+
+  const rexCalls = join(elsewhere, 'rex-calls.jsonl')
+  writeFileSync(join(elsewhere, 'rex'), `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(rexCalls)}, JSON.stringify(args) + '\\n')
+if (args[0] === 'ls') console.log(JSON.stringify({ sessions: [{ session_id: 'session:r1', label: 'stack-apps' }] }))
+else if (args[0] === 'window' && args[1] === 'ls') console.log(JSON.stringify({ windows: [{ window_id: 'window:w1', label: ${JSON.stringify(p.id)} }] }))
+else console.log('ok')
+`, { mode: 0o700 })
+
+  const env = { ...p.env, PATH: elsewhere + ':' + p.env.PATH }
+  p.ok('browser', 'up', p.id, '--yes')
+  writeFileSync(p.dir + '/rex.json', JSON.stringify({ sessionId: 'session:r1', windowId: 'window:w1' }), { mode: 0o600 })
+
+  const firstDown = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'down', p.id], {
+    cwd: elsewhere, env, encoding: 'utf8'
+  })
+  assert.equal(firstDown.status, 1)
+  assert(existsSync(p.dir + '/rex.json'))
+  assert(!existsSync(rexCalls))
+
+  p.write('Makefile', '.PHONY: bad\nbad:\n\t@true\n')
+  const retryDown = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'down', p.id], {
+    cwd: elsewhere, env, encoding: 'utf8'
+  })
+  assert.equal(retryDown.status, 0, retryDown.stderr)
+  assert(!existsSync(p.dir))
+  const calls = readFileSync(rexCalls, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert(calls.some(args => args[0] === 'kill' && args[1] === 'session:r1'))
+})
+
+test('renderPanel shows Vite-style status, shortcuts, confirmation, and feedback', () => {
+  const { renderPanel } = require('../dist/panel')
+  const base = renderPanel({
+    id: 'demo',
+    status: 'running',
+    units: { server: 'active', browser: 'active' },
+    browserHeadless: true,
+    readyMs: 789.4,
+    url: 'http://127.0.0.1:4000',
+    root: '/tmp/my-app',
+    hasCli: true
+  }, false)
+  assert.match(base, /^STACK demo  ready in 789 ms$/m)
+  assert.match(base, /^→  Local:    http:\/\/127\.0\.0\.1:4000$/m)
+  assert.match(base, /^→  Project:  \/tmp\/my-app$/m)
+  assert.match(base, /^→  Units:    server, browser \(headless\)$/m)
+  assert.match(base, /^o open browser  ·  t terminal  ·  s smoke  ·  d stop$/m)
+
+  const confirm = renderPanel({
+    id: 'demo',
+    status: 'running',
+    units: { server: 'active' },
+    url: null,
+    root: null,
+    hasCli: false,
+    confirmStop: true
+  }, false)
+  assert(!confirm.includes('t terminal'))
+  assert.match(confirm, /stop demo\? press y to confirm, n to cancel/)
+
+  const feedback = renderPanel({
+    id: 'demo',
+    status: 'running',
+    units: { server: 'active', browser: 'active' },
+    url: null,
+    root: null,
+    hasCli: false,
+    feedback: { time: '09:30:00', text: 'smoke passed', kind: 'ok' }
+  }, false)
+  assert.match(feedback, /^09:30:00 \[stack\] smoke passed$/m)
+})
+
+test('user config (~/.config/stack/config.toml) and STACK_REX control opt-in Rex on up and default log-format', t => {
+  const { loadUserConfig, resolveRexOption } = require('../dist/config')
+  const p = project(t)
+  const elsewhere = mkdtempSync(join(__dirname, 'elsewhere-'))
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }))
+
+  copyFileSync(join(__dirname, 'fixtures/app.cjs'), p.cwd + '/app.cjs')
+  p.write('Makefile', '.PHONY: serve login smoke\nserve login smoke:\n\t@node app.cjs $@\n')
+
+  const callsFile = join(elsewhere, 'rex-calls.jsonl')
+  writeFileSync(join(elsewhere, 'rex'), `#!/usr/bin/env node
+const { appendFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+appendFileSync(${JSON.stringify(callsFile)}, JSON.stringify(args) + '\\n')
+if (args[0] === 'ls') console.log(JSON.stringify({ sessions: [] }))
+else if (args[0] === 'new') console.log(JSON.stringify({ session_id: 'session:up-1', initial_windows: [{ window_id: 'window:up-1', block_ids: ['block:up-1'] }] }))
+else if (args[0] === 'window' && args[1] === 'ls') console.log(JSON.stringify({ session_id: 'session:up-1', windows: [{ window_id: 'window:up-1' }] }))
+else if (args[0] === 'split') console.log(JSON.stringify({ block_ids: ['block:up-2'] }))
+else console.log('ok')
+`, { mode: 0o700 })
+
+  const configDir = join(p.cwd, 'xdg-config', 'stack')
+  execFileSync('mkdir', ['-p', configDir])
+  writeFileSync(join(configDir, 'config.toml'), 'rex = true\nlog-format = "json"\nunknown-future-key = 1\n')
+  writeFileSync(join(p.cwd, 'user-config.toml'), 'rex = true\nlog-format = "json"\nunknown-future-key = 1\n')
+
+  const savedConfig = process.env.STACK_CONFIG
+  const savedXdg = process.env.XDG_CONFIG_HOME
+  const savedRex = process.env.STACK_REX
+  const savedHeadless = process.env.STACK_HEADLESS
+  try {
+    delete process.env.STACK_CONFIG
+    process.env.XDG_CONFIG_HOME = join(p.cwd, 'xdg-config')
+    delete process.env.STACK_REX
+    delete process.env.STACK_HEADLESS
+    assert.deepEqual(loadUserConfig(), { rex: true, 'log-format': 'json' })
+    assert.deepEqual(resolveRexOption(false, false), { enabled: true, explicit: false })
+    assert.deepEqual(resolveRexOption(false, true), { enabled: false, explicit: true })
+    process.env.STACK_HEADLESS = '1'
+    assert.deepEqual(resolveRexOption(false, false), { enabled: false, explicit: false })
+    process.env.STACK_REX = '1'
+    assert.deepEqual(resolveRexOption(false, false), { enabled: true, explicit: true })
+    process.env.STACK_REX = '0'
+    assert.deepEqual(resolveRexOption(false, false), { enabled: false, explicit: true })
+    assert.deepEqual(resolveRexOption(true, false), { enabled: true, explicit: true })
+    assert.throws(() => resolveRexOption(true, true), /Cannot combine --rex and --no-rex/)
+    process.env.STACK_REX = 'maybe'
+    assert.throws(() => resolveRexOption(false, false), /STACK_REX must be/)
+  } finally {
+    if (savedConfig === undefined) delete process.env.STACK_CONFIG; else process.env.STACK_CONFIG = savedConfig
+    if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = savedXdg
+    if (savedRex === undefined) delete process.env.STACK_REX; else process.env.STACK_REX = savedRex
+    if (savedHeadless === undefined) delete process.env.STACK_HEADLESS; else process.env.STACK_HEADLESS = savedHeadless
+  }
+
+  const rexEnv = { ...p.env, PATH: elsewhere + ':' + p.env.PATH, STACK_REX: '1' }
+  const upRes = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'browser', 'up', p.id, '--yes'], {
+    cwd: p.cwd, env: rexEnv, encoding: 'utf8'
+  })
+  assert.equal(upRes.status, 0, upRes.stderr)
+  assert.match(upRes.stdout, new RegExp(`rex session ready: stack-apps / ${p.id}`))
+  assert.match(upRes.stdout, new RegExp(`browser ready ${p.id}`))
+
+  const logsFromConfig = spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'logs', '--bootstrap', p.id], {
+    cwd: elsewhere, env: p.env, encoding: 'utf8'
+  })
+  assert.equal(logsFromConfig.status, 0, logsFromConfig.stderr)
+  const parsed = logsFromConfig.stdout.trim().split('\n').map(line => JSON.parse(line))
+  assert(parsed.some(event => event.message === 'setup ready'))
+
+  const calls = readFileSync(callsFile, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert(calls.some(args => args[0] === 'new' && args[1] === 'stack-apps'))
+  const splitCalls = calls.filter(args => args[0] === 'split')
+  assert(splitCalls.every(args => args.includes('--log-format') && args.includes('json')))
+
+  spawnSync(process.execPath, [join(__dirname, '../dist/cli.js'), 'down', p.id], { cwd: elsewhere, env: rexEnv })
 })

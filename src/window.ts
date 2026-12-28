@@ -48,8 +48,11 @@ async function launch() {
   if (!dir || !existsSync(dir + '/ready')) throw new Error('Instance not ready')
   if (process.argv[2] === 'terminal') return terminal()
   const { context } = await show()
-  writeFileSync(dir + '/visible', '')
+  writeFileSync(dir + '/visible', process.env.STACK_HEADLESS === '1' ? 'headless\n' : 'visible\n')
   await context.waitForEvent('close', { timeout: 0 })
 }
 
-if (require.main === module) launch().catch(() => process.exit(1))
+if (require.main === module) launch().catch(error => {
+  console.error('stack:', error instanceof Error ? error.message : String(error))
+  process.exit(1)
+})
